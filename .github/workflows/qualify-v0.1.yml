@@ -40,9 +40,67 @@ jobs:
           bash -n scripts/validate-ios.sh
           python3 -m unittest discover -s scripts/tests -v
       - name: Compile and execute native tests
+        id: native
         env:
           TIMETRACE_OUTPUT_DIR: ${{ runner.temp }}/timetrace-validation
         run: bash scripts/validate-ios.sh
+      - name: Classify native failure without exposing raw diagnostics
+        if: ${{ failure() && steps.native.outcome == 'failure' }}
+        env:
+          TIMETRACE_OUTPUT_DIR: ${{ runner.temp }}/timetrace-validation
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          from pathlib import Path
+          private = Path(os.environ['TIMETRACE_OUTPUT_DIR']) / 'private'
+          for name in ('handoff.log', 'project-list.json', 'destinations.txt', 'xcodebuild-test.log', 'test-summary.json', 'test-tree.json'):
+              file = private / name
+              print(f'{name}: {"nonempty" if file.is_file() and file.stat().st_size else "absent_or_empty"}')
+          print('result_bundle_present:', (private / 'TimeTrace.xcresult').is_dir())
+          def read(name):
+              file = private / name
+              return file.read_text(encoding='utf-8', errors='replace') if file.is_file() else ''
+          handoff = read('handoff.log')
+          build = read('xcodebuild-test.log')
+          version = re.search(r'^Xcode ([0-9]+(?:\.[0-9]+){0,2})$', handoff, re.M)
+          if version:
+              print('xcode_version:', version.group(1))
+          status = re.search(r'^xcodebuild status: ([0-9]{1,3})$', handoff, re.M)
+          if status:
+              print('xcodebuild_exit_status:', status.group(1))
+          for tag, needle in (
+              ('PROJECT_SCHEMA_MISMATCH', 'Project is missing the expected scheme or targets'),
+              ('NO_ELIGIBLE_SIMULATOR', 'No eligible iPhone simulator'),
+              ('PROJECT_PARSE_ERROR', 'project cannot be opened'),
+              ('PROJECT_DAMAGED', 'project is damaged'),
+              ('SCHEME_MISSING', 'does not contain a scheme named'),
+              ('JSON_PARSE_ERROR', 'JSONDecodeError'),
+              ('PYTHON_KEY_ERROR', 'KeyError:'),
+              ('VALIDATOR_REJECTION', 'Validation gate:'),
+              ('XCODEBUILD_ERROR', 'xcodebuild: error:'),
+              ('COMPILER_ERROR', 'error:'),
+              ('TEST_FAILURE', '** TEST FAILED **'),
+          ):
+              print(f'{tag}:', needle.lower() in (handoff + build).lower())
+          try:
+              listing = json.loads(read('project-list.json'))
+              project = listing.get('project', {})
+              print('expected_project_scheme:', 'TimeTrace' in project.get('schemes', []))
+              print('expected_project_targets:', {'TimeTrace', 'TimeTraceTests'} <= set(project.get('targets', [])))
+          except (ValueError, TypeError, AttributeError):
+              print('project_listing_parseable: false')
+          destinations = read('destinations.txt')
+          print('available_destination_header:', bool(re.search(r'Available destinations for (?:the )?"TimeTrace" scheme:', destinations)))
+          print('simulator_entries_present:', 'platform:iOS Simulator' in destinations)
+          if destinations:
+              sys.path.insert(0, 'scripts')
+              try:
+                  from ci_gate import choose_destination
+                  choose_destination(destinations)
+                  print('baseline_selector_accepts: true')
+              except (ValueError, OSError):
+                  print('baseline_selector_accepts: false')
+          PY
       - name: Record sanitized simulator evidence
         if: success()
         env:
