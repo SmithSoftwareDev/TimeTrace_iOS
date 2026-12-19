@@ -1,0 +1,46 @@
+name: TimeTrace Phase B1 storage qualification
+on:
+  push:
+    branches: [ci/qualify-phase-b]
+    paths: ['.github/workflows/qualify-phase-b.yml']
+permissions:
+  contents: read
+concurrency:
+  group: timetrace-native-validation
+  cancel-in-progress: false
+env:
+  EXPECTED_SOURCE: '64c97c1d0b932aecc640598329a8745de341d7e4'
+  EXPECTED_TREE: 'fd5bb1eb9d4312ccf6ff7b1a5059dd5eb5d107ea'
+jobs:
+  storage-native:
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.ref == 'refs/heads/ci/qualify-phase-b' && github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout CI harness at exact workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+      - name: Checkout exact storage candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EXPECTED_SOURCE }}
+          path: source
+          persist-credentials: false
+      - name: Verify revisions and portable regressions
+        working-directory: source
+        shell: bash
+        run: |
+          test "$(git -C ../harness rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C ../harness status --porcelain)"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          test -z "$(git status --porcelain)"
+          bash -n scripts/validate-ios.sh
+          python3 -m unittest discover -s scripts/tests -v
+      - name: Run current simulator storage and regression tests
+        working-directory: source
+        shell: bash
+        run: python3 ../harness/.github/ci/phase_b.py
