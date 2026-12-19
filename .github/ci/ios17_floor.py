@@ -53,8 +53,17 @@ def main():
     if free<MIN_FREE:
         emit('floor_unavailable',{'runtime':'17.0','reason':'insufficient_conservative_disk_budget','download_attempted':False})
         raise QualificationError('no installed iOS 17.0 simulator and insufficient disk budget for official runtime package')
-    # Prefer an installed Xcode 16.x (older supported SDK); otherwise the oldest eligible Xcode.
-    version,label,env=min(candidates,key=lambda x:x[0])
+    # The version-specific command is not available in every supported Xcode.
+    capable=[]
+    for index,(version,label,env) in enumerate(candidates):
+        help_log=root/f'download-help-{index}.log'
+        call(['xcodebuild','-help'],source,env,help_log,timeout=30)
+        help_text=read(help_log)
+        if '-downloadPlatform' in help_text and '-buildVersion' in help_text:
+            capable.append((version,label,env))
+    emit('floor_download_capability',{'capable_xcode_versions':sorted({x[1] for x in capable})})
+    require(capable,'no installed Xcode advertises version-specific runtime download')
+    version,label,env=max(capable,key=lambda x:x[0])
     log=root/'download.log'
     status=call(['xcodebuild','-downloadPlatform','iOS','-buildVersion','17.0'],source,env,log,timeout=420)
     emit('floor_download_result',{'runtime':'17.0','xcode':label,'exit':status,'disk_space_error':'no space' in read(log).lower(),'unavailable_error':'not available' in read(log).lower()})
