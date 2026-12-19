@@ -27,6 +27,8 @@ struct LogEntry: Codable, Equatable, Identifiable {
 enum LogError: LocalizedError {
     case emptyMessage, messageTooLong, missingEntry, unavailable, invalidStore
     case emptyExport, pdfLayout, invalidTimestamp
+    case invalidKey, missingKey, keyUnavailable, authenticationFailed
+    case inconsistentStore, missingStore, storageLimit, staleStore
 
     var errorDescription: String? {
         switch self {
@@ -35,6 +37,12 @@ enum LogError: LocalizedError {
         case .missingEntry: return "This entry no longer exists."
         case .unavailable: return "The log is unavailable. Retry loading it first."
         case .invalidStore: return "The saved log could not be read. It has not been changed."
+        case .invalidKey, .missingKey: return "The log key is missing or invalid. The saved file was not replaced."
+        case .keyUnavailable: return "Secure storage is unavailable. Try again while the device is unlocked."
+        case .authenticationFailed: return "The saved log could not be authenticated. It was not replaced."
+        case .inconsistentStore, .missingStore: return "The saved log and secure storage state do not agree. No automatic reset was performed."
+        case .storageLimit: return "The log exceeds the supported storage size. No automatic deletion was performed."
+        case .staleStore: return "The saved log changed. Retry loading it before making changes."
         case .invalidTimestamp: return "Choose a valid date and time."
         case .emptyExport: return "Select at least one entry."
         case .pdfLayout: return "The PDF could not be laid out. Try a text or JSON export."
