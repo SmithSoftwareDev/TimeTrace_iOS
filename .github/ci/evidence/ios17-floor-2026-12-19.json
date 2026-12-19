@@ -1,0 +1,356 @@
+{
+  "schema": 1,
+  "date": "2026-12-19",
+  "repository": "SmithSoftwareDev/TimeTrace_iOS",
+  "approvedSource": "92bb4bfe87b3daa6a9c4d895269b83ed20be92dd",
+  "approvedTree": "42e00e0329f4abccddd172fa1c320c7bc12d0ab3",
+  "qualification": "exact iOS 17.0 deployment-floor simulator",
+  "attempts": [
+    {
+      "workflowRun": 50550301830,
+      "qualificationCommit": "02e71c497b1186dde7948be1ab124e663bbd4942",
+      "workflowConclusion": "failure",
+      "portable": {
+        "passed": 43
+      },
+      "evidence": [
+        {
+          "sha256": "484f2a2e4bfcd4b9711ccc16b12ab699f7f1dc05c369cd19c18af3595e57ea7e",
+          "payload": {
+            "clean": true,
+            "kind": "source_identity",
+            "source": "92bb4bfe87b3daa6a9c4d895269b83ed20be92dd",
+            "tree": "42e00e0329f4abccddd172fa1c320c7bc12d0ab3"
+          }
+        },
+        {
+          "sha256": "3efd5f0864b1bf9b26a0e4b84357fc57d0b04093118ef1fe7c54f50d54c2dc75",
+          "payload": {
+            "free_bytes": 47956385792,
+            "kind": "floor_download_preflight",
+            "minimum_free_bytes": 21474836480,
+            "official_download_only": true,
+            "runtime": "17.0"
+          }
+        },
+        {
+          "sha256": "7b903b83e290dedb8b356dcae0e9fc8434d40c33c84dca78bd240e5d9d0a48fb",
+          "payload": {
+            "disk_space_error": false,
+            "exit": 64,
+            "kind": "floor_download_result",
+            "runtime": "17.0",
+            "unavailable_error": false,
+            "xcode": "16.0"
+          }
+        }
+      ],
+      "note": "Official runtime download exited 64 with Xcode 16.0. No native test result."
+    },
+    {
+      "workflowRun": 50550612298,
+      "qualificationCommit": "55323599f3ace4550c2decb2ebcaed360c72b47c",
+      "workflowConclusion": "success",
+      "portable": {
+        "passed": 43
+      },
+      "evidence": [
+        {
+          "sha256": "484f2a2e4bfcd4b9711ccc16b12ab699f7f1dc05c369cd19c18af3595e57ea7e",
+          "payload": {
+            "clean": true,
+            "kind": "source_identity",
+            "source": "92bb4bfe87b3daa6a9c4d895269b83ed20be92dd",
+            "tree": "42e00e0329f4abccddd172fa1c320c7bc12d0ab3"
+          }
+        },
+        {
+          "sha256": "48746a6809882c34ab7eb45796f64d2bf3cd118e122ec879f612baed19cb84ab",
+          "payload": {
+            "free_bytes": 47514120192,
+            "kind": "floor_download_preflight",
+            "minimum_free_bytes": 21474836480,
+            "official_download_only": true,
+            "runtime": "17.0"
+          }
+        },
+        {
+          "sha256": "cf41cb8969870229ac18bbcb4fd3b7202e11a12c735d35eab08e5674f2057964",
+          "payload": {
+            "capable_xcode_versions": [
+              "16.1",
+              "16.2",
+              "16.3",
+              "16.4",
+              "26.0.1",
+              "26.1.1",
+              "26.2",
+              "26.3"
+            ],
+            "kind": "floor_download_capability"
+          }
+        },
+        {
+          "sha256": "56d342ce12a000d4aca776e875a50733fcbb45beea3fb68cfcdb2a719fee3620",
+          "payload": {
+            "disk_space_error": false,
+            "exit": 0,
+            "kind": "floor_download_result",
+            "runtime": "17.0",
+            "unavailable_error": false,
+            "xcode": "26.3"
+          }
+        },
+        {
+          "sha256": "645fc36b0e8c669879b2430ab8e5e0cd42e2925b28cd24a3d07304f16b6af747",
+          "payload": {
+            "installed_before_attempt": false,
+            "kind": "floor_runtime_selected",
+            "runtime": "17.0.0",
+            "xcode": "26.3"
+          }
+        },
+        {
+          "sha256": "ee601ad6dbc6fea0794c32c5b3f72ef9b5ceb33ead8887da4922ec717d875579",
+          "payload": {
+            "fixture": {
+              "summary": {
+                "expectedFailures": 0,
+                "failedTests": 0,
+                "failure_list_count": 0,
+                "passedTests": 21,
+                "result": "Passed",
+                "skippedTests": 0,
+                "totalTestCount": 21
+              },
+              "testNodes": [
+                {
+                  "children": [
+                    {
+                      "children": [
+                        {
+                          "children": [
+                            {
+                              "identifier_url_present": true,
+                              "name": "testAllFormatsRejectEmptySelection()",
+                              "nodeIdentifier": "ExportTests/testAllFormatsRejectEmptySelection()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testEveryExportUsesCorrectedTimestampsAndOrder()",
+                              "nodeIdentifier": "ExportTests/testEveryExportUsesCorrectedTimestampsAndOrder()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testJSONIsChronologicalAndContainsOnlyExportFields()",
+                              "nodeIdentifier": "ExportTests/testJSONIsChronologicalAndContainsOnlyExportFields()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testMarkdownIsChronologicalAndEscapesMarkup()",
+                              "nodeIdentifier": "ExportTests/testMarkdownIsChronologicalAndEscapesMarkup()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testPDFContainsReadableMessagesAndTimestampsInOrder()",
+                              "nodeIdentifier": "ExportTests/testPDFContainsReadableMessagesAndTimestampsInOrder()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testPDFPaginatesWithoutDroppingEntries()",
+                              "nodeIdentifier": "ExportTests/testPDFPaginatesWithoutDroppingEntries()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testSelectedExportAndTemporaryFileCleanup()",
+                              "nodeIdentifier": "ExportTests/testSelectedExportAndTemporaryFileCleanup()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testTextIsChronological()",
+                              "nodeIdentifier": "ExportTests/testTextIsChronological()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            }
+                          ],
+                          "identifier_url_present": true,
+                          "name": "ExportTests",
+                          "nodeType": "Test Suite",
+                          "result": "Passed"
+                        },
+                        {
+                          "children": [
+                            {
+                              "identifier_url_present": true,
+                              "name": "testAddEditDeleteAndRelaunch()",
+                              "nodeIdentifier": "LogTests/testAddEditDeleteAndRelaunch()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testCorruptStoreNeverOverwritten()",
+                              "nodeIdentifier": "LogTests/testCorruptStoreNeverOverwritten()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testDiskRoundTripPreservesExactInstantAndOrder()",
+                              "nodeIdentifier": "LogTests/testDiskRoundTripPreservesExactInstantAndOrder()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testFailedTimestampWriteDoesNotPublishCorrection()",
+                              "nodeIdentifier": "LogTests/testFailedTimestampWriteDoesNotPublishCorrection()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testFailedWriteDoesNotPublishChanges()",
+                              "nodeIdentifier": "LogTests/testFailedWriteDoesNotPublishChanges()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testFallBackHoursRemainDistinct()",
+                              "nodeIdentifier": "LogTests/testFallBackHoursRemainDistinct()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testIncompleteVersionTwoFileIsNotTreatedAsLegacy()",
+                              "nodeIdentifier": "LogTests/testIncompleteVersionTwoFileIsNotTreatedAsLegacy()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testMessageRules()",
+                              "nodeIdentifier": "LogTests/testMessageRules()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testRetryAfterReadFailure()",
+                              "nodeIdentifier": "LogTests/testRetryAfterReadFailure()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testSameTimeEntriesUseStableTieBreak()",
+                              "nodeIdentifier": "LogTests/testSameTimeEntriesUseStableTieBreak()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testTimestampCorrectionReordersAndSurvivesRelaunch()",
+                              "nodeIdentifier": "LogTests/testTimestampCorrectionReordersAndSurvivesRelaunch()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testTimestampFormattingAndDST()",
+                              "nodeIdentifier": "LogTests/testTimestampFormattingAndDST()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            },
+                            {
+                              "identifier_url_present": true,
+                              "name": "testVersionOneMigrationPreservesRecordsAndWritesVersionTwoOnEdit()",
+                              "nodeIdentifier": "LogTests/testVersionOneMigrationPreservesRecordsAndWritesVersionTwoOnEdit()",
+                              "nodeType": "Test Case",
+                              "result": "Passed"
+                            }
+                          ],
+                          "identifier_url_present": true,
+                          "name": "LogTests",
+                          "nodeType": "Test Suite",
+                          "result": "Passed"
+                        }
+                      ],
+                      "identifier_url_present": true,
+                      "name": "TimeTraceTests",
+                      "nodeType": "Unit test bundle",
+                      "result": "Passed"
+                    }
+                  ],
+                  "nodeType": "Test Plan",
+                  "result": "Passed"
+                }
+              ]
+            },
+            "kind": "debug_pass",
+            "mode": "debug-floor",
+            "report": {
+              "passed": 21,
+              "platform": "iOS Simulator",
+              "target": "TimeTraceTests",
+              "tests": [
+                "TimeTraceTests/ExportTests/testAllFormatsRejectEmptySelection",
+                "TimeTraceTests/ExportTests/testEveryExportUsesCorrectedTimestampsAndOrder",
+                "TimeTraceTests/ExportTests/testJSONIsChronologicalAndContainsOnlyExportFields",
+                "TimeTraceTests/ExportTests/testMarkdownIsChronologicalAndEscapesMarkup",
+                "TimeTraceTests/ExportTests/testPDFContainsReadableMessagesAndTimestampsInOrder",
+                "TimeTraceTests/ExportTests/testPDFPaginatesWithoutDroppingEntries",
+                "TimeTraceTests/ExportTests/testSelectedExportAndTemporaryFileCleanup",
+                "TimeTraceTests/ExportTests/testTextIsChronological",
+                "TimeTraceTests/LogTests/testAddEditDeleteAndRelaunch",
+                "TimeTraceTests/LogTests/testCorruptStoreNeverOverwritten",
+                "TimeTraceTests/LogTests/testDiskRoundTripPreservesExactInstantAndOrder",
+                "TimeTraceTests/LogTests/testFailedTimestampWriteDoesNotPublishCorrection",
+                "TimeTraceTests/LogTests/testFailedWriteDoesNotPublishChanges",
+                "TimeTraceTests/LogTests/testFallBackHoursRemainDistinct",
+                "TimeTraceTests/LogTests/testIncompleteVersionTwoFileIsNotTreatedAsLegacy",
+                "TimeTraceTests/LogTests/testMessageRules",
+                "TimeTraceTests/LogTests/testRetryAfterReadFailure",
+                "TimeTraceTests/LogTests/testSameTimeEntriesUseStableTieBreak",
+                "TimeTraceTests/LogTests/testTimestampCorrectionReordersAndSurvivesRelaunch",
+                "TimeTraceTests/LogTests/testTimestampFormattingAndDST",
+                "TimeTraceTests/LogTests/testVersionOneMigrationPreservesRecordsAndWritesVersionTwoOnEdit"
+              ]
+            },
+            "runtime": "17.0.0",
+            "xcode": "26.3"
+          }
+        }
+      ],
+      "note": "Version-specific official runtime download succeeded; exact iOS 17.0.0 simulator Debug qualification passed 21/21."
+    }
+  ],
+  "independentVerification": {
+    "allNinePayloadChecksumsMatch": true,
+    "sourceAndTreeMatch": true,
+    "baselineIdentitiesMatch": true,
+    "sanitizedSummaryAndTreePass": true
+  },
+  "notes": [
+    "No application source changes, signing credentials, uploaded Actions artifacts, raw diagnostics, or physical-device validation.",
+    "Evidence SHA-256 covers each original compact sorted-key JSON payload.",
+    "Sanitized summary retains failure-list count; independent validation reconstructs an empty failure list after verifying a count of zero.",
+    "Simulator floor compatibility does not constitute physical-device acceptance."
+  ]
+}
