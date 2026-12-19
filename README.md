@@ -3,9 +3,10 @@
 An offline, timestamped notebook for iPhone from **Smith Software Development**.
 Contact [contact@smithsoftware.org](mailto:contact@smithsoftware.org).
 
-**Unfinished development software. Use only fictional entries.** The log contains
-readable JSON. **Do not use it for sensitive information.** App-managed authenticated encryption, screen shielding, native
-validation and physical-device acceptance are pending. Treat every shared file
+**Unfinished development software. Use only fictional entries.**
+**Do not use it for sensitive information.** This development candidate implements
+authenticated storage and migration; security review, screen shielding,
+protected-data coordination and physical-device acceptance remain pending. Treat every shared file
 as readable by its recipient. All entries are selected by default.
 
 ## Development
@@ -49,17 +50,24 @@ See the [security policy](SECURITY.md), [roadmap](ROADMAP.md),
 The app uses its private sandbox. It retains the original directory names so
 upgrades can find previously saved logs and clean up old temporary exports.
 
-- `Library/Application Support/MomentLine/entries.json` contains a version-2 JSON
-  envelope. Each entry holds a UUID, message, creation time and editable event
-  time. Both dates use seconds since 2001-01-01 UTC. On reading v1, the event
-  time defaults to creation time. The next successful mutation writes v2.
-  Earlier v1-only builds cannot read this format.
-- A missing file initializes an empty log. A failed initial load disables
-  editing and export and offers retry. The model publishes changes only after
-  the atomic file write succeeds.
-- The app requests complete file protection for the log and temporary exports
-  and excludes the private log directory from backup. Device behavior still
-  needs verification. The app has no independent encryption or cloud sync.
+- `Library/Application Support/MomentLine/entries.json` retains its original name
+  and location but uses a v3 authenticated binary envelope (AES-256-GCM). The
+  entire version-2 JSON payload, including UUIDs and both exact dates, is sealed
+  with a fresh nonce per write. On first successful opening, legacy v1/v2 logs
+  migrate in place; v1 event time defaults to creation time. Older builds cannot
+  read the encrypted format. Opening a migrated log never falls back to JSON.
+- A device-only, unlocked-only Keychain key protects the log. Key loss makes
+  ciphertext unrecoverable. Keys do not transfer automatically to other devices,
+  and Keychain state may survive app deletion. Use a strong device passcode.
+  Missing/inconsistent initialized state, invalid data and authentication failures
+  block edits instead of replacing the file. A failed load offers safe retry.
+- A bounded migration (64 MiB serialized payload limit) uses a durable Keychain
+  marker; incomplete transactions reconcile only matching original bytes or
+  verified authenticated replacements. No plaintext staging copy is created.
+  Oversized logs are not truncated or reset. Changes publish only after atomic
+  replacement succeeds. The app requests complete file protection for the log
+  and temporary exports and excludes the log directory from backup. Hardware
+  verification remains mandatory. No cloud sync is implemented.
 - Temporary exports use a unique folder under `MomentLineExports`. The app
   attempts cleanup on dismissal and at launch. Copies shared elsewhere are
   outside its control. Deletion provides no forensic erasure guarantee.
