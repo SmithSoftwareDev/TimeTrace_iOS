@@ -1,0 +1,62 @@
+name: TimeTrace v0.1 isolated native qualification
+# CI-only branch: never merge this harness into the application branches.
+on:
+  push:
+    branches: [ci/qualify-v0.1]
+    paths: ['.github/workflows/qualify-v0.1.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: timetrace-native-validation
+  cancel-in-progress: false
+
+env:
+  EXPECTED_SOURCE: '92bb4bfe87b3daa6a9c4d895269b83ed20be92dd'
+  EXPECTED_TREE: '42e00e0329f4abccddd172fa1c320c7bc12d0ab3'
+
+jobs:
+  ios-tests:
+    # Standard hosted runner only; do not run if the repository becomes private.
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.ref == 'refs/heads/ci/qualify-v0.1' && github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout exact approved source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EXPECTED_SOURCE }}
+          persist-credentials: false
+      - name: Verify source identity
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          test -z "$(git status --porcelain)"
+          printf 'Verified approved source: %s\nVerified approved tree: %s\n' "$EXPECTED_SOURCE" "$EXPECTED_TREE"
+      - name: Run all portable regressions
+        run: |
+          bash -n scripts/validate-ios.sh
+          python3 -m unittest discover -s scripts/tests -v
+      - name: Compile and execute native tests
+        env:
+          TIMETRACE_OUTPUT_DIR: ${{ runner.temp }}/timetrace-validation
+        run: bash scripts/validate-ios.sh
+      - name: Record sanitized simulator evidence
+        if: success()
+        env:
+          TIMETRACE_OUTPUT_DIR: ${{ runner.temp }}/timetrace-validation
+        run: |
+          set -euo pipefail
+          report="$TIMETRACE_OUTPUT_DIR/evidence/validation.json"
+          test -s "$report"
+          printf 'Sanitized evidence SHA-256: '
+          shasum -a 256 < "$report"
+          cat "$report"
+          {
+            printf '## Verified native simulator evidence\n\nSource: `%s`\n\nTree: `%s`\n\n' "$EXPECTED_SOURCE" "$EXPECTED_TREE"
+            printf '\n```json\n'
+            cat "$report"
+            printf '\n```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
