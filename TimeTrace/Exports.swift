@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import Foundation
+import UIKit
+import CoreText
+
+enum ExportFormat: String, CaseIterable, Identifiable {
+    case markdown = "md"
+    case json = "json"
+    case text = "txt"
+    case pdf = "pdf"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .markdown: return "Markdown (.md)"
+        case .json: return "JSON (.json)"
+        case .text: return "Plain text (.txt)"
+        case .pdf: return "PDF (.pdf)"
+        }
+    }
+}
+
+@MainActor
+enum Exporter {
+    private struct Record: Encodable {
+        let message: String
+        let timestamp: String
+    }
+
+    static func data(for entries: [LogEntry], format: ExportFormat) throws -> Data {
+        guard !entries.isEmpty else { throw LogError.emptyExport }
+        let records = LogEntry.chronological(entries).map {
+            Record(message: $0.message, timestamp: Timestamp.export($0.timestamp))
+        }
+        switch format {
+        case .json:
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            return try encoder.encode(records)
+        case .markdown:
+            let rows = records.map { "- \(escapeMarkdown($0.message)) — \($0.timestamp)" }
+            return Data(("# TimeTrace\n\n" + rows.joined(separator: "\n") + "\n").utf8)
+        case .text:
+            let rows = records.map { "\($0.message) — \($0.timestamp)" }
+            return Data((rows.joined(separator: "\n") + "\n").utf8)
+        case .pdf:
+            return try pdf(records)
+        }
+    }
+
+    // CommonMark permits backslash escaping all ASCII punctuation.
+    private static func escapeMarkdown(_ message: String) -> String {
+        let punctuation = CharacterSet(charactersIn:
+            "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+        )
+        return message.unicodeScalars.map {
+            punctuation.contains($0) ? "\\\($0)" : String($0)
+        }.joined()
+    }
+
+    private static func pdf(_ records: [Record]) throws -> Data {
+        let document = NSMutableAttributedString(string: "TimeTrace\n\n", attributes: [
+            .font: UIFont.boldSystemFont(ofSize: 21), .foregroundColor: UIColor.black
+        ])
+        for record in records {
+            document.append(NSAttributedString(string: record.message + "\n", attributes: [
+                .font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.black
+            ]))
+            document.append(NSAttributedString(string: record.timestamp + "\n\n", attributes: [
+                .font: UIFont.systemFont(ofSize: 10), .foregroundColor: UIColor.darkGray
+            ]))
+        }
+        let bounds = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let frameBounds = bounds.insetBy(dx: 42, dy: 42)
+        let framesetter = CTFramesetterCreateWithAttributedString(document as CFAttributedString)
+        let renderer = UIGraphicsPDFRenderer(bounds: bounds)
+        var stalled = false
+        let result = renderer.pdfData { context in
+            var offset = 0
+            while offset < document.length {
+                context.beginPage()
+                let cg = context.cgContext
+                cg.saveGState()
+                cg.translateBy(x: 0, y: bounds.height)
+                cg.scaleBy(x: 1, y: -1)
+                cg.textMatrix = .identity
+                let path = CGPath(rect: frameBounds, transform: nil)
+                let frame = CTFramesetterCreateFrame(
+                    framesetter, CFRange(location: offset, length: 0), path, nil
+                )
+                let visible = CTFrameGetVisibleStringRange(frame)
+                guard visible.length > 0 else {
+                    cg.restoreGState()
+                    stalled = true
+                    break
+                }
+                CTFrameDraw(frame, cg)
+                cg.restoreGState()
+                offset += visible.length
+            }
+        }
+        guard !stalled else { throw LogError.pdfLayout }
+        return result
+    }
+}
+
+struct ShareFile: Identifiable {
+    let url: URL
+    var id: URL { url }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    }
+}
+
+@MainActor
+enum ExportFiles {
+    private static var root: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent(
+            "MomentLineExports", isDirectory: true
+        )
+    }
+
+    static func removeAbandonedFiles() {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    static func make(entries: [LogEntry], format: ExportFormat) throws -> ShareFile {
+        let data = try Exporter.data(for: entries, format: format)
+        let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let url = folder.appendingPathComponent("TimeTrace.\(format.rawValue)")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            return ShareFile(url: url)
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+    }
+}

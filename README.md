@@ -1,0 +1,139 @@
+# TimeTrace v0.1
+
+An offline, timestamped notebook for iPhone from **Smith Software Development**.
+Contact [contact@smithsoftware.org](mailto:contact@smithsoftware.org).
+
+**Unfinished development software. Use only fictional entries.** The log contains
+readable JSON. **Do not use it for sensitive information.** App-managed authenticated encryption, screen shielding, native
+validation and physical-device acceptance are pending. Treat every shared file
+as readable by its recipient. All entries are selected by default.
+
+## Development
+
+The project targets iPhone on iOS 17 or later. Its current marketing version is
+0.1 (build 3). Open `TimeTrace.xcodeproj` with the shared `TimeTrace` scheme.
+Use a clean simulator for testing. No signing team is configured. Preserve
+the existing bundle IDs and internal directory names for upgrade compatibility.
+Changing either can make an existing log appear empty.
+
+Run the portable checks from the repository root with Python 3.9+ and Bash.
+
+```sh
+python3 -m unittest discover -s scripts/tests -v
+bash -n scripts/validate-ios.sh
+```
+
+These tests use synthetic Apple command output. See [native acceptance](docs/NATIVE_ACCEPTANCE.md)
+for the separate Xcode 16+ procedure and its current limitations. GitHub Actions
+is manual only. The workflow uploads a limited validation report. Keep raw
+result bundles, diagnostics, device identifiers and paths private.
+
+See the [security policy](SECURITY.md), [roadmap](ROADMAP.md),
+[contribution guide](CONTRIBUTING.md) and [design goals](docs/DESIGN_DIRECTION.md).
+
+## Use
+
+1. Enter a short message in the bottom field and press **+** or Done. TimeTrace
+   trims whitespace, converts line breaks to spaces and limits a message to
+   280 Swift characters and 4,096 UTF-8 bytes.
+2. Tap a row to edit the message or local timestamp. Correcting a time reorders
+   the newest-first list. Reset restores the original creation instant.
+   Cancel discards changes. Creation time and identity stay fixed.
+3. Swipe left, tap Delete and confirm. VoiceOver also offers a Delete action.
+4. Choose Export, check the selected entries and choose one format. **All
+   entries start selected.** Tap Share file and choose a destination. A
+   recipient or cloud service can keep a copy even after local deletion.
+
+## Storage and privacy
+
+The app uses its private sandbox. It retains the original directory names so
+upgrades can find previously saved logs and clean up old temporary exports.
+
+- `Library/Application Support/MomentLine/entries.json` contains a version-2 JSON
+  envelope. Each entry holds a UUID, message, creation time and editable event
+  time. Both dates use seconds since 2001-01-01 UTC. On reading v1, the event
+  time defaults to creation time. The next successful mutation writes v2.
+  Earlier v1-only builds cannot read this format.
+- A missing file initializes an empty log. A failed initial load disables
+  editing and export and offers retry. The model publishes changes only after
+  the atomic file write succeeds.
+- The app requests complete file protection for the log and temporary exports
+  and excludes the private log directory from backup. Device behavior still
+  needs verification. The app has no independent encryption or cloud sync.
+- Temporary exports use a unique folder under `MomentLineExports`. The app
+  attempts cleanup on dismissal and at launch. Copies shared elsewhere are
+  outside its control. Deletion provides no forensic erasure guarantee.
+- The app has no account, networking, analytics, ads or tracking integrations.
+  Keyboards and share destinations may handle data independently. The privacy
+  manifest declares no tracking, collection or required-reason API use.
+  Review the built privacy report when dependencies or system APIs change.
+
+### Apple reference documentation
+
+- [Data file protection](https://developer.apple.com/documentation/foundation/nsdata/writingoptions/completefileprotection)
+- [Backup exclusion](https://developer.apple.com/documentation/foundation/urlresourcevalues/isexcludedfrombackup)
+- [Share sheet](https://developer.apple.com/documentation/uikit/uiactivityviewcontroller)
+
+## Export examples
+
+Every export includes **only the selected messages and their current (possibly corrected) timestamps**
+(with a heading in Markdown/PDF), oldest to newest. JSON exports omit internal
+UUIDs, original creation times and storage metadata.
+
+### Markdown
+
+```md
+# TimeTrace
+
+- 12ft — 2026-12-15T19:14:00.000Z
+- Next — 2026-12-15T19:15:00.000Z
+```
+
+### Plain text
+
+```text
+12ft — 2026-12-15T19:14:00.000Z
+Next — 2026-12-15T19:15:00.000Z
+```
+
+### JSON
+
+```json
+[
+  {
+    "message": "12ft",
+    "timestamp": "2026-12-15T19:14:00.000Z"
+  },
+  {
+    "message": "Next",
+    "timestamp": "2026-12-15T19:15:00.000Z"
+  }
+]
+```
+
+### PDF
+
+The PDF renderer places a heading above the messages, each followed by its
+UTC timestamp. Confirm selectable text and pagination during native testing.
+
+## Implementation
+
+| Component | Responsibility |
+|---|---|
+| `LogModel.swift` | Entry identity, validation, date formatting and sorting |
+| `LogStore.swift` | Versioned disk persistence and observable state |
+| `ContentView.swift` | Timeline, composer, editing and deletion |
+| `ExportView.swift` | Selection, file type and system share sheet |
+| `Exports.swift` | Markdown, text, JSON and paginated PDF rendering |
+| `Tests/` | Chronology, persistence, migration, failures and exports |
+
+The app uses Apple SDK frameworks only. XCTest and PDFKit are test dependencies.
+The Python validation tools use the standard library.
+
+## License
+
+SPDX-License-Identifier: AGPL-3.0-only
+
+The project is licensed under the GNU Affero General Public License, version 3
+only. See the complete [LICENSE](LICENSE) for the terms. Contributions are
+accepted under AGPL-3.0-only.
