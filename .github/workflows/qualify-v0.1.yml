@@ -39,6 +39,121 @@ jobs:
         run: |
           bash -n scripts/validate-ios.sh
           python3 -m unittest discover -s scripts/tests -v
+      - name: Select installed Xcode with a validator-eligible simulator
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from ci_gate import choose_destination
+          def capture(argv, env=None):
+              try:
+                  return subprocess.run(argv, env=env, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, text=True,
+                                        errors='replace', timeout=60, check=False)
+              except (OSError, subprocess.TimeoutExpired):
+                  return None
+          def classify(output):
+              counts = dict(available_rows=0, simulator_rows=0, full_rows=0,
+                            iphone_rows=0, valid_uuid_rows=0, numeric_runtime_rows=0,
+                            eligible_runtime_rows=0, duplicate_key_rows=0,
+                            ineligible_simulator_rows=0, missing_os_rows=0)
+              from uuid import UUID
+              available = False
+              ineligible = False
+              for line in output.splitlines():
+                  line = line.strip()
+                  if re.fullmatch(r'Available destinations for (?:the )?"TimeTrace" scheme:', line):
+                      available, ineligible = True, False
+                      continue
+                  if 'destinations for' in line.lower():
+                      available, ineligible = False, 'ineligible' in line.lower()
+                      continue
+                  if ineligible and 'platform:iOS Simulator' in line:
+                      counts['ineligible_simulator_rows'] += 1
+                  if not available or not line.startswith('{'):
+                      continue
+                  counts['available_rows'] += 1
+                  if 'platform:iOS Simulator' not in line:
+                      continue
+                  counts['simulator_rows'] += 1
+                  if not re.fullmatch(r'\{[^{}]+\}', line):
+                      continue
+                  counts['full_rows'] += 1
+                  pairs = [(k.strip(), v.strip()) for k, v in re.findall(r'([^,{}:]+):\s*([^,{}]+)', line)]
+                  fields = dict(pairs)
+                  if len(fields) != len(pairs):
+                      counts['duplicate_key_rows'] += 1
+                      continue
+                  if not fields.get('name', '').startswith('iPhone'):
+                      continue
+                  counts['iphone_rows'] += 1
+                  try:
+                      UUID(fields['id'])
+                      counts['valid_uuid_rows'] += 1
+                  except (KeyError, ValueError):
+                      continue
+                  if 'OS' not in fields:
+                      counts['missing_os_rows'] += 1
+                  try:
+                      parts = tuple(int(x) for x in fields['OS'].split('.'))
+                      counts['numeric_runtime_rows'] += 1
+                      if 1 <= len(parts) <= 3 and parts[0] >= 17 and min(parts) >= 0:
+                          counts['eligible_runtime_rows'] += 1
+                  except (KeyError, ValueError):
+                      pass
+              return counts
+          candidates = [None]
+          for app in sorted(Path('/Applications').glob('Xcode*.app'), reverse=True):
+              if re.fullmatch(r'Xcode[A-Za-z0-9._-]*\.app', app.name) and (app / 'Contents/Developer').is_dir():
+                  candidates.append(str(app / 'Contents/Developer'))
+          checked = set()
+          for developer_dir in candidates:
+              env = os.environ.copy()
+              if developer_dir:
+                  env['DEVELOPER_DIR'] = developer_dir
+              location = capture(['xcode-select', '-p'], env)
+              if developer_dir is None and location and location.returncode == 0:
+                  selected = location.stdout.strip()
+              else:
+                  selected = developer_dir
+              if selected in checked:
+                  continue
+              checked.add(selected)
+              version = capture(['xcodebuild', '-version'], env)
+              match = re.search(r'^Xcode ([0-9]+(?:\.[0-9]+){0,2})$', version.stdout, re.M) if version else None
+              if not match or int(match.group(1).split('.')[0]) < 16:
+                  print('Xcode version unavailable or below supported floor')
+                  continue
+              label = match.group(1)
+              result = capture(['xcodebuild', '-project', 'TimeTrace.xcodeproj', '-scheme', 'TimeTrace', '-showdestinations'], env)
+              if not result or result.returncode != 0:
+                  print(f'Xcode {label}: destination listing failed')
+                  continue
+              print(f'Xcode {label}:', json.dumps(classify(result.stdout), sort_keys=True))
+              try:
+                  choose_destination(result.stdout)
+              except ValueError:
+                  inventory = capture(['xcrun', 'simctl', 'list', 'devices', 'available', '-j'], env)
+                  try:
+                      devices = json.loads(inventory.stdout)['devices'] if inventory and inventory.returncode == 0 else {}
+                      runtime_counts = {}
+                      for runtime, items in devices.items():
+                          m = re.fullmatch(r'com\.apple\.CoreSimulator\.SimRuntime\.iOS-([0-9]+(?:-[0-9]+){0,2})', runtime)
+                          if m:
+                              runtime_counts[m.group(1).replace('-', '.')] = sum(d.get('isAvailable') is True and str(d.get('name', '')).startswith('iPhone') for d in items)
+                      print('Available iPhone simulator counts by runtime:', json.dumps(runtime_counts, sort_keys=True))
+                  except (ValueError, TypeError, KeyError, AttributeError):
+                      print('Simulator inventory could not be parsed')
+                  continue
+              if developer_dir:
+                  with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as github_env:
+                      github_env.write(f'DEVELOPER_DIR={developer_dir}\n')
+              print(f'Xcode {label}: approved destination selector accepted')
+              break
+          else:
+              sys.exit('No installed Xcode has a destination accepted by the approved validator')
+          PY
       - name: Compile and execute native tests
         id: native
         env:
