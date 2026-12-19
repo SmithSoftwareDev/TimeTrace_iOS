@@ -1,9 +1,11 @@
 # TimeTrace v0.1 security policy
 
 **Unfinished and unsuitable for sensitive information.** Use fictional entries
-only. The current app stores readable JSON, requests complete iOS file
-protection and backup exclusion, and writes atomically. App-managed encryption,
-inactive-screen shielding and protected-data coordination are pending.
+only. This development candidate implements authenticated storage, device-only
+Keychain items and in-place v1/v2 migration. It requests complete iOS file
+protection and backup exclusion, with atomic writes. Native qualification,
+independent security review, inactive-screen shielding, protected-data
+coordination and hardware evidence remain required before sensitive use.
 
 ## Reporting vulnerabilities
 
