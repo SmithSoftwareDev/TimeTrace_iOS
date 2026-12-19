@@ -1,0 +1,37 @@
+name: iOS native validation
+# Manual only during initial qualification. No push/PR builds until approved.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: timetrace-native-validation
+  cancel-in-progress: false
+
+jobs:
+  ios-tests:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run all portable regressions
+        run: |
+          bash -n scripts/validate-ios.sh
+          python3 -m unittest discover -s scripts/tests -v
+      - name: Compile and execute native tests
+        env:
+          TIMETRACE_OUTPUT_DIR: ${{ runner.temp }}/timetrace-validation
+        run: bash scripts/validate-ios.sh
+      - name: Upload verified simulator report
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timetrace-native-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/timetrace-validation/evidence/validation.json
+          if-no-files-found: error
+          retention-days: 7

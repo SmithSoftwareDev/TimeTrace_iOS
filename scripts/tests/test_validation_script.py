@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Mock the Apple commands to test shell wiring; this never compiles Swift."""
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from fixtures import BASELINE, ROOT, baseline_tree, summary
+
+
+class WorkflowScriptTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.bin = self.base / "bin"
+        self.bin.mkdir()
+        self.output = self.base / "result"
+        stubs = {
+            "uname": 'printf "Darwin\\n"',
+            "sw_vers": 'printf "Synthetic macOS fixture\\n"',
+            "xcode-select": 'printf "/mock/Xcode.app/Contents/Developer\\n"',
+            "xcodebuild": r'''
+if [[ "${1:-}" == "-version" ]]; then
+    printf 'Xcode 26.2\nBuild version MOCK\n'
+elif [[ " $* " == *" -list "* ]]; then
+    printf '{"project":{"schemes":["TimeTrace"],"targets":["TimeTrace","TimeTraceTests"]}}\n'
+elif [[ " $* " == *" -showdestinations "* ]]; then
+    printf '{ platform:iOS, id:SYNTHETIC-DEVICE, name:Private Phone }\n' >&2
+    printf 'Available destinations for the "TimeTrace" scheme:\n'
+    printf '{ platform:iOS, id:SYNTHETIC-DEVICE, name:Private Phone }\n'
+    printf '{ platform:iOS Simulator, id:AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA, OS:26.2, name:iPhone 17 }\n'
+else
+    [[ "$*" == *"platform=iOS Simulator,id=AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"* ]] || exit 91
+    while (( $# )); do
+        if [[ "$1" == "-resultBundlePath" ]]; then
+            mkdir "$2"
+            break
+        fi
+        shift
+    done
+    printf 'Private Phone SYNTHETIC-DEVICE\n' >&2
+    printf 'Synthetic native output; NOT an actual build\n'
+    exit "${MOCK_BUILD_STATUS:-0}"
+fi
+''',
+            "xcrun": r'''
+if [[ "${1:-}" == "--version" ]]; then
+    printf 'Mock xcrun\n'
+elif [[ " $* " == *" summary "* ]]; then
+    cat "$MOCK_SUMMARY"
+    exit "${MOCK_SUMMARY_STATUS:-0}"
+elif [[ " $* " == *" tests "* ]]; then
+    [[ "${MOCK_NO_TREE:-0}" == 0 ]] || exit 1
+    cat "$MOCK_TREE"
+    exit "${MOCK_TREE_STATUS:-0}"
+else
+    exit 92
+fi
+''',
+        }
+        for name, body in stubs.items():
+            f = self.bin / name
+            f.write_text("#!/usr/bin/env bash\nset -eu\n" + body + "\n", encoding="utf-8")
+            f.chmod(0o755)
+        self.tree = self.base / "tree.json"
+        self.tree.write_text(json.dumps(baseline_tree()))
+        self.summary = self.base / "summary.json"
+        self.summary.write_text(json.dumps(summary()))
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith(("TIMETRACE_", "MOCK_"))}
+        self.env.update({
+            "PATH": str(self.bin) + os.pathsep + self.env["PATH"],
+            "TIMETRACE_OUTPUT_DIR": str(self.output),
+            "MOCK_TREE": str(self.tree),
+            "MOCK_SUMMARY": str(self.summary),
+        })
+
+    def execute(self, **extra):
+        env = {**self.env, **extra}
+        return subprocess.run(["bash", str(ROOT / "scripts/validate-ios.sh")],
+                              env=env, capture_output=True, text=True, timeout=15)
+
+    def test_synthetic_success_with_complete_test_tree(self):
+        result = self.execute()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Synthetic native output", (self.output / "private/xcodebuild-test.log").read_text())
+        self.assertTrue((self.output / "private/test-tree.json").is_file())
+        report = json.loads((self.output / "evidence/validation.json").read_text())
+        self.assertEqual(report["passed"], 21)
+        self.assertEqual(report["tests"], sorted(BASELINE))
+
+    def test_xcodebuild_failure_is_not_masked_by_tee(self):
+        result = self.execute(MOCK_BUILD_STATUS="65")
+        self.assertEqual(result.returncode, 65, result.stdout + result.stderr)
+        self.assertIn("FAIL: native build/test command failed", result.stdout)
+
+    def test_missing_xcresult_tree_blocks_success(self):
+        result = self.execute(MOCK_NO_TREE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL: no XCTest result evidence", result.stdout)
+
+    def test_existing_output_directory_is_not_overwritten(self):
+        self.output.mkdir()
+        sentinel = self.output / "keep.txt"
+        sentinel.write_text("retain", encoding="utf-8")
+        result = self.execute()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(sentinel.read_text(), "retain")
+
+    def assert_blocked(self, **env):
+        run = self.execute(**env)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertFalse((self.output / "evidence/validation.json").exists())
+
+    def test_summary_extraction_failure_even_with_valid_output(self):
+        self.assert_blocked(MOCK_SUMMARY_STATUS="70")
+
+    def test_tree_extraction_failure_even_with_valid_output(self):
+        self.assert_blocked(MOCK_TREE_STATUS="70")
+
+    def test_empty_summary(self):
+        self.summary.write_text("")
+        self.assert_blocked()
+
+    def test_malformed_tree(self):
+        self.tree.write_text('{"testNodes":')
+        self.assert_blocked()
+
+    def test_missing_summary_fields(self):
+        self.summary.write_text("{}")
+        self.assert_blocked()
+
+    def test_inconsistent_counts(self):
+        self.summary.write_text(json.dumps(dict(summary(), passedTests=20)))
+        self.assert_blocked()
+
+    def test_physical_device_and_simulator_information_stays_private(self):
+        raw = {"name": "Private Phone", "id": "SYNTHETIC-DEVICE"}
+        self.summary.write_text(json.dumps(dict(summary(), devices=[raw])))
+        self.tree.write_text(json.dumps(dict(baseline_tree(), devices=[raw])))
+        result = self.execute()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        private = self.output / "private"
+        self.assertIn(raw["id"], (private / "destinations.txt").read_text())
+        self.assertIn(raw["name"], (private / "xcodebuild-test.log").read_text())
+        shared = self.output / "evidence"
+        self.assertEqual(list(shared.iterdir()), [shared / "validation.json"])
+        visible = result.stdout + result.stderr + (shared / "validation.json").read_text()
+        for marker in (*raw.values(), "AAAAAAAA-AAAA", "iPhone 17", str(self.base)):
+            self.assertNotIn(marker, visible)
+
+    def test_failed_build_keeps_diagnostics_private(self):
+        result = self.execute(MOCK_BUILD_STATUS="65", MOCK_SUMMARY_STATUS="70")
+        self.assertEqual(result.returncode, 65)
+        self.assertNotIn("SYNTHETIC-DEVICE", result.stdout + result.stderr)
+        self.assertNotIn("Private Phone", result.stdout + result.stderr)
+        self.assertFalse((self.output / "evidence/validation.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
