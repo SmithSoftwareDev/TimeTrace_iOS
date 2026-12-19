@@ -7,7 +7,35 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fixtures import BASELINE, ROOT, baseline_tree, summary
+from fixtures import BASELINE, ROOT, baseline_tree, case, tree, summary
+
+
+# Keep the original 21 identities immutable in the baseline fixture. The
+# shell's synthetic success must now also include the twelve storage tests.
+STORAGE_METHODS = (
+    "testEncryptedRoundTripNonceUnicodeAndEmptyDeletion",
+    "testAuthenticatedHeaderNonceCiphertextTagAndTruncationReject",
+    "testMissingWrongLengthWrongAndUnavailableKeyNeverReplaced",
+    "testMissingFileStaleKeychainAndDowngradeRejected",
+    "testLegacyV2MigrationPreservesCorrectionAndOrder",
+    "testMigrationInterruptionBeforeKeyAndBeforeReplacement",
+    "testMigrationInterruptionAfterReplacementReopensWithoutRewrite",
+    "testPendingMigrationRejectsChangedLegacyMissingSourceAndUnrelatedCiphertext",
+    "testFreshInitializationRetryAndMissingPendingKeyCiphertext",
+    "testFailedReplacementAndStaleWriterNeverPublishOrOverwrite",
+    "testInvalidEntriesAndUnsupportedMarkerDoNotModifyStore",
+    "testRealKeychainDeviceOnlyItemsAndReopen",
+)
+CURRENT = BASELINE + ["TimeTraceTests/LogTests/" + method for method in STORAGE_METHODS]
+
+
+def current_tree():
+    return tree(*(case(method, suite=suite)
+                  for _, suite, method in (line.split("/") for line in CURRENT)))
+
+
+def current_summary():
+    return dict(summary(), totalTestCount=len(CURRENT), passedTests=len(CURRENT))
 
 
 class WorkflowScriptTests(unittest.TestCase):
@@ -66,9 +94,9 @@ fi
             f.write_text("#!/usr/bin/env bash\nset -eu\n" + body + "\n", encoding="utf-8")
             f.chmod(0o755)
         self.tree = self.base / "tree.json"
-        self.tree.write_text(json.dumps(baseline_tree()))
+        self.tree.write_text(json.dumps(current_tree()))
         self.summary = self.base / "summary.json"
-        self.summary.write_text(json.dumps(summary()))
+        self.summary.write_text(json.dumps(current_summary()))
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("TIMETRACE_", "MOCK_"))}
         self.env.update({
@@ -89,13 +117,18 @@ fi
         self.assertIn("Synthetic native output", (self.output / "private/xcodebuild-test.log").read_text())
         self.assertTrue((self.output / "private/test-tree.json").is_file())
         report = json.loads((self.output / "evidence/validation.json").read_text())
-        self.assertEqual(report["passed"], 21)
-        self.assertEqual(report["tests"], sorted(BASELINE))
+        self.assertEqual(report["passed"], len(CURRENT))
+        self.assertEqual(report["tests"], sorted(CURRENT))
 
     def test_xcodebuild_failure_is_not_masked_by_tee(self):
         result = self.execute(MOCK_BUILD_STATUS="65")
         self.assertEqual(result.returncode, 65, result.stdout + result.stderr)
         self.assertIn("FAIL: native build/test command failed", result.stdout)
+
+    def test_baseline_only_does_not_qualify_new_storage_tests(self):
+        self.tree.write_text(json.dumps(baseline_tree()))
+        self.summary.write_text(json.dumps(summary()))
+        self.assert_blocked()
 
     def test_missing_xcresult_tree_blocks_success(self):
         result = self.execute(MOCK_NO_TREE="1")
@@ -134,13 +167,13 @@ fi
         self.assert_blocked()
 
     def test_inconsistent_counts(self):
-        self.summary.write_text(json.dumps(dict(summary(), passedTests=20)))
+        self.summary.write_text(json.dumps(dict(current_summary(), passedTests=len(CURRENT) - 1)))
         self.assert_blocked()
 
     def test_physical_device_and_simulator_information_stays_private(self):
         raw = {"name": "Private Phone", "id": "SYNTHETIC-DEVICE"}
-        self.summary.write_text(json.dumps(dict(summary(), devices=[raw])))
-        self.tree.write_text(json.dumps(dict(baseline_tree(), devices=[raw])))
+        self.summary.write_text(json.dumps(dict(current_summary(), devices=[raw])))
+        self.tree.write_text(json.dumps(dict(current_tree(), devices=[raw])))
         result = self.execute()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         private = self.output / "private"
