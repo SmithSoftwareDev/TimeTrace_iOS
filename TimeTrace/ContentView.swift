@@ -46,7 +46,7 @@ struct ContentView: View {
                     VStack(spacing: 12) {
                         ContentUnavailableView(
                             "Unable to open log", systemImage: "exclamationmark.circle",
-                            description: Text("Your saved file was not changed. Try again while your device is unlocked.")
+                            description: Text(store.loadError ?? "Retry while your device is unlocked. No automatic reset was performed.")
                         )
                         Button("Retry") { store.reload() }
                             .buttonStyle(.borderedProminent)
