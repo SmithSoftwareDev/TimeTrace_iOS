@@ -1,0 +1,46 @@
+name: TimeTrace exact iOS 17.0 runtime qualification
+on:
+  push:
+    branches: [ci/qualify-v0.1]
+    paths: ['.github/workflows/qualify-ios17-floor.yml']
+permissions:
+  contents: read
+concurrency:
+  group: timetrace-native-validation
+  cancel-in-progress: false
+env:
+  EXPECTED_SOURCE: '92bb4bfe87b3daa6a9c4d895269b83ed20be92dd'
+  EXPECTED_TREE: '42e00e0329f4abccddd172fa1c320c7bc12d0ab3'
+jobs:
+  exact-floor:
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.ref == 'refs/heads/ci/qualify-v0.1' && github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout CI harness at exact workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+      - name: Checkout exact approved source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EXPECTED_SOURCE }}
+          path: source
+          persist-credentials: false
+      - name: Verify revisions and portable regressions
+        working-directory: source
+        shell: bash
+        run: |
+          test "$(git -C ../harness rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C ../harness status --porcelain)"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          test -z "$(git status --porcelain)"
+          bash -n scripts/validate-ios.sh
+          python3 -m unittest discover -s scripts/tests -v
+      - name: Attempt exact 17.0 only with safe disk capacity
+        working-directory: source
+        shell: bash
+        run: python3 ../harness/.github/ci/ios17_floor.py
