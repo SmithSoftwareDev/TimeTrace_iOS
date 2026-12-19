@@ -1,33 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
 import Combine
+import CryptoKit
 
-/// Private, versioned JSON file. All changes replace the file atomically.
+/// A single transaction lock covers all disk instances in this process.
+/// The app has no extensions/shared containers or other writers.
 struct LogDisk {
     let directory: URL
     var excludeFromBackup = true
+    let secrets: LogSecrets
+    // Injection point for isolated failure tests. Live writes always use
+    // Foundation atomic replacement with complete file protection.
+    var replaceFile: (Data, URL) throws -> Void = { data, url in
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
+    }
+    private static let transaction = NSLock()
 
     var file: URL { directory.appendingPathComponent("entries.json") }
-
-    private struct VersionHeader: Decodable {
-        let version: Int
-    }
-
-    // Version 1 used creation time for both the event and the original record.
-    private struct LegacyEnvelope: Decodable {
-        struct Entry: Decodable {
-            let id: UUID
-            let createdAt: Date
-            let message: String
-        }
-        let version: Int
-        let entries: [Entry]
-    }
-
-    private struct Envelope: Codable {
-        let version: Int
-        let entries: [LogEntry]
-    }
 
     static func live() throws -> LogDisk {
         let folder = try FileManager.default.url(
@@ -36,12 +25,13 @@ struct LogDisk {
         )
         return LogDisk(directory: folder.appendingPathComponent(
             "MomentLine", isDirectory: true
-        ))
+        ), secrets: KeychainLogSecrets(service: "org.example.MomentLine.local-log"))
     }
 
     private func prepare() throws {
         try FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true
+            at: directory, withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.complete]
         )
         if excludeFromBackup {
             var folder = directory
@@ -51,48 +41,141 @@ struct LogDisk {
         }
     }
 
-    func load() throws -> [LogEntry] {
-        try prepare()
-        let data: Data
-        do {
-            data = try Data(contentsOf: file)
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile
-            || error.code == .fileNoSuchFile {
-            return []
-        }
-        let decoder = JSONDecoder()
-        let version = try decoder.decode(VersionHeader.self, from: data).version
-        let entries: [LogEntry]
-        switch version {
-        case 1:
-            let legacy = try decoder.decode(LegacyEnvelope.self, from: data)
-            entries = legacy.entries.map {
-                LogEntry(id: $0.id, createdAt: $0.createdAt,
-                         timestamp: $0.createdAt, message: $0.message)
-            }
-        case 2:
-            entries = try decoder.decode(Envelope.self, from: data).entries
-        default:
+    private func readFile() throws -> Data? {
+        let values: URLResourceValues
+        do { values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile ||
+            error.code == .fileNoSuchFile { return nil }
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
             throw LogError.invalidStore
         }
-        guard Set(entries.map(\.id)).count == entries.count,
-              entries.allSatisfy({
-                  $0.createdAt.timeIntervalSinceReferenceDate.isFinite &&
-                  $0.timestamp.timeIntervalSinceReferenceDate.isFinite &&
-                  (try? MessageRules.validate($0.message)) == $0.message
-              }) else { throw LogError.invalidStore }
-        // Reading v1 is non-destructive. The next successful write uses v2.
-        return LogEntry.chronological(entries)
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var data = Data()
+        let limit = LegacyLogCodec.maxPayloadBytes + SecureLogCodec.overhead
+        while let chunk = try handle.read(upToCount: min(1024 * 1024, limit + 1 - data.count)),
+              !chunk.isEmpty {
+            data.append(chunk)
+            guard data.count <= limit else { throw LogError.storageLimit }
+        }
+        return data
     }
 
-    func save(_ entries: [LogEntry]) throws {
+    private func readKey() throws -> Data? {
+        let bytes = try secrets.read(.key)
+        if let bytes, bytes.count != 32 { throw LogError.invalidKey }
+        return bytes
+    }
+
+    private func readMarker() throws -> LogInitialization? {
+        guard let bytes = try secrets.read(.marker) else { return nil }
+        return try LogInitialization(bytes: bytes)
+    }
+
+    private func requireKey(_ bytes: Data?) throws -> Data {
+        guard let bytes else { throw LogError.missingKey }
+        return bytes
+    }
+
+    private func reopen(_ data: Data, key: Data, expected: Data? = nil) throws -> [LogEntry] {
+        let payload = try SecureLogCodec.open(data, key: key)
+        if let expected, SecureLogCodec.digest(payload) != expected {
+            throw LogError.inconsistentStore
+        }
+        return try LegacyLogCodec.decode(payload, allowV1: false)
+    }
+
+    private func pendingPayload(_ data: Data?, marker: LogInitialization) throws -> Data {
+        switch marker {
+        case .fresh:
+            guard data == nil else { throw LogError.inconsistentStore }
+            return try LegacyLogCodec.encode([])
+        case .legacy(let source, _):
+            guard let data, SecureLogCodec.digest(data) == source else {
+                throw LogError.inconsistentStore
+            }
+            return try LegacyLogCodec.encode(LegacyLogCodec.decode(data))
+        case .ready: throw LogError.inconsistentStore
+        }
+    }
+
+    func load() throws -> [LogEntry] {
+        Self.transaction.lock()
+        defer { Self.transaction.unlock() }
         try prepare()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(Envelope(
-            version: 2, entries: LogEntry.chronological(entries)
-        ))
-        try data.write(to: file, options: [.atomic, .completeFileProtection])
+        let data = try readFile()
+        let existingKey = try readKey()
+        var marker = try readMarker()
+
+        if marker == nil {
+            // No state may be synthesized for existing ciphertext or an orphan key.
+            guard existingKey == nil else { throw LogError.inconsistentStore }
+            let initial: LogInitialization
+            if let data {
+                guard !data.starts(with: SecureLogCodec.magic) else { throw LogError.missingKey }
+                let payload = try LegacyLogCodec.encode(LegacyLogCodec.decode(data))
+                initial = .legacy(SecureLogCodec.digest(data), SecureLogCodec.digest(payload))
+            } else {
+                initial = .fresh(SecureLogCodec.digest(try LegacyLogCodec.encode([])))
+            }
+            // Marker first: a crash before key creation can be retried only
+            // while the exact expected source (or fresh absence) remains.
+            try secrets.insert(initial.bytes, for: .marker)
+            marker = initial
+        }
+
+        guard let marker else { throw LogError.inconsistentStore }
+        if marker == .ready {
+            guard let data else { throw LogError.missingStore }
+            return try reopen(data, key: requireKey(existingKey))
+        }
+
+        guard let expected = marker.expectedPayload else { throw LogError.inconsistentStore }
+        if let data, data.starts(with: SecureLogCodec.magic) {
+            // Replacement completed before marker finalization. Never create a
+            // replacement key or retry from legacy on failed authentication.
+            let entries = try reopen(data, key: requireKey(existingKey), expected: expected)
+            try secrets.finalizeMarker()
+            return entries
+        }
+
+        let payload = try pendingPayload(data, marker: marker)
+        guard SecureLogCodec.digest(payload) == expected else { throw LogError.inconsistentStore }
+        let key: Data
+        if let existingKey { key = existingKey }
+        else {
+            key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+            try secrets.insert(key, for: .key)
+        }
+        let sealed = try SecureLogCodec.seal(payload, key: key)
+        // Verify before replacing the legacy file. No plaintext staging.
+        let expectedEntries = try reopen(sealed, key: key, expected: expected)
+        guard try readFile() == data else { throw LogError.inconsistentStore }
+        try replaceFile(sealed, file)
+        guard let committed = try readFile() else { throw LogError.missingStore }
+        let actual = try reopen(committed, key: key, expected: expected)
+        guard actual == expectedEntries else { throw LogError.inconsistentStore }
+        try secrets.finalizeMarker()
+        return actual
+    }
+
+    func save(_ entries: [LogEntry], replacing previous: [LogEntry]) throws {
+        Self.transaction.lock()
+        defer { Self.transaction.unlock() }
+        try prepare()
+        guard try readMarker() == .ready else { throw LogError.inconsistentStore }
+        let key = try requireKey(readKey())
+        guard let current = try readFile() else { throw LogError.missingStore }
+        guard try reopen(current, key: key) == previous else { throw LogError.staleStore }
+        let payload = try LegacyLogCodec.encode(entries)
+        let sealed = try SecureLogCodec.seal(payload, key: key)
+        guard try reopen(sealed, key: key) == LegacyLogCodec.validate(entries) else {
+            throw LogError.inconsistentStore
+        }
+        guard try readFile() == current else { throw LogError.staleStore }
+        // Atomic replacement is the commit point. Do not introduce a fallible
+        // post-commit check that could report an ordinary save as uncommitted.
+        try replaceFile(sealed, file)
     }
 }
 
@@ -101,6 +184,7 @@ struct LogDisk {
 final class LogStore: ObservableObject {
     @Published private(set) var entries: [LogEntry] = []
     @Published private(set) var loadFailed = false
+    @Published private(set) var loadError: String?
     private let makeDisk: () throws -> LogDisk
     private var disk: LogDisk?
 
@@ -116,17 +200,36 @@ final class LogStore: ObservableObject {
             disk = candidate
             entries = loaded
             loadFailed = false
+            loadError = nil
         } catch {
             disk = nil
+            entries = []
             loadFailed = true
+            loadError = (error as? LogError)?.localizedDescription
         }
     }
 
     private func commit(_ next: [LogEntry]) throws {
         guard !loadFailed, let disk else { throw LogError.unavailable }
         let ordered = LogEntry.chronological(next)
-        try disk.save(ordered)
-        entries = ordered
+        do {
+            try disk.save(ordered, replacing: entries)
+            entries = ordered
+        } catch {
+            // An ordinary failed replacement retains the draft and published
+            // entries. Integrity or key failures require an explicit reload.
+            if let issue = error as? LogError {
+                switch issue {
+                case .invalidStore, .missingKey, .invalidKey, .keyUnavailable,
+                     .authenticationFailed, .inconsistentStore, .missingStore, .staleStore:
+                    self.disk = nil
+                    loadFailed = true
+                    loadError = issue.localizedDescription
+                default: break
+                }
+            }
+            throw error
+        }
     }
 
     func add(_ message: String, at date: Date = Date()) throws {
