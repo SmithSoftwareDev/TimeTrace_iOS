@@ -5,8 +5,9 @@ Contact [contact@smithsoftware.org](mailto:contact@smithsoftware.org).
 
 **Unfinished development software. Use only fictional entries.**
 **Do not use it for sensitive information.** This development candidate implements
-authenticated storage and migration; security review, screen shielding,
-protected-data coordination and physical-device acceptance remain pending. Treat every shared file
+authenticated storage and migration, protected-data coordination and
+inactive-scene covers. Independent security review, integrated native
+qualification and physical-device acceptance remain pending. Treat every shared file
 as readable by its recipient. All entries are selected by default.
 
 ## Development
@@ -68,6 +69,13 @@ upgrades can find previously saved logs and clean up old temporary exports.
   replacement succeeds. The app requests complete file protection for the log
   and temporary exports and excludes the log directory from backup. Hardware
   verification remains mandatory. No cloud sync is implemented.
+- The app covers inactive app windows, including presented sheets, with a
+  neutral view. Protected-data loss revokes the current editing/sharing session,
+  clears accessible decrypted entries and unsaved drafts, and attempts to remove
+  in-flight local exports. It reopens authenticated storage on confirmed unlock.
+  Ordinary inactive transitions alone do not discard drafts. iOS screenshots,
+  third-party keyboards, share destinations and physical memory erasure are
+  outside this protection. Device behavior still requires acceptance testing.
 - Temporary exports use a unique folder under `MomentLineExports`. The app
   attempts cleanup on dismissal and at launch. Copies shared elsewhere are
   outside its control. Deletion provides no forensic erasure guarantee.
@@ -129,7 +137,9 @@ UTC timestamp. Confirm selectable text and pagination during native testing.
 | Component | Responsibility |
 |---|---|
 | `LogModel.swift` | Entry identity, validation, date formatting and sorting |
-| `LogStore.swift` | Versioned disk persistence and observable state |
+| `LogStore.swift` | Versioned disk persistence and protected session state |
+| `SecureLog.swift` | Authenticated framing, legacy codec and device-only secrets |
+| `Privacy.swift` | Per-scene covers, protected-data notifications and fresh presentation gating |
 | `ContentView.swift` | Timeline, composer, editing and deletion |
 | `ExportView.swift` | Selection, file type and system share sheet |
 | `Exports.swift` | Markdown, text, JSON and paginated PDF rendering |
