@@ -46,6 +46,6 @@ There is no guarantee of forensic erasure, cross-device recovery or protection
 against a privileged rollback of both disk and Keychain state. The bounded
 migration's canonical JSON encoding is checked by digest; if an interrupted
 migration crosses an incompatible encoder change, retry fails closed instead
-of discarding or replacing records. Lock/unlock, screen and export lifecycle
-and physical-device checks are separate work. No sensitive records may be used
+of discarding or replacing records. See [protected-data coordination](PRIVACY_LIFECYCLE.md) for the Phase B2
+lifecycle design. Physical-device checks remain separate work. No sensitive records may be used
 until independent review and the remaining acceptance gates pass.
