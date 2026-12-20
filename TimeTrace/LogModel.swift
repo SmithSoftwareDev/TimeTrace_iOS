@@ -24,6 +24,60 @@ struct LogEntry: Codable, Equatable, Identifiable {
     }
 }
 
+/// Calendar-day sections use corrected event instants, not creation dates.
+struct TimelineDay: Identifiable, Equatable {
+    let day: Date
+    var entries: [LogEntry]
+    var id: Date { day }
+
+    static func newestFirst(_ entries: [LogEntry], calendar: Calendar,
+                            timeZone: TimeZone) -> [TimelineDay] {
+        var local = calendar
+        local.timeZone = timeZone
+        var days: [TimelineDay] = []
+        // Reverse the same canonical order used by storage and export,
+        // retaining its deterministic UUID tie-break.
+        for entry in LogEntry.chronological(entries).reversed() {
+            let day = local.startOfDay(for: entry.timestamp)
+            if days.last?.day == day {
+                days[days.count - 1].entries.append(entry)
+            } else {
+                days.append(TimelineDay(day: day, entries: [entry]))
+            }
+        }
+        return days
+    }
+}
+
+/// Selection starts empty in every new sheet and never silently selects
+/// newly added records. Only current IDs may be shared.
+struct ExportSelection: Equatable {
+    private(set) var ids: Set<UUID> = []
+
+    func liveIDs(in entries: [LogEntry]) -> Set<UUID> {
+        ids.intersection(entries.map(\.id))
+    }
+
+    mutating func reconcile(with entries: [LogEntry]) {
+        ids = liveIDs(in: entries)
+    }
+
+    mutating func toggle(_ id: UUID, in entries: [LogEntry]) {
+        reconcile(with: entries)
+        guard entries.contains(where: { $0.id == id }) else { return }
+        if ids.contains(id) { ids.remove(id) }
+        else { ids.insert(id) }
+    }
+
+    mutating func toggleAll(in entries: [LogEntry]) {
+        let available = Set(entries.map(\.id))
+        let current = ids.intersection(available)
+        ids = current == available ? [] : available
+    }
+
+    mutating func clear() { ids.removeAll() }
+}
+
 enum LogError: LocalizedError {
     case emptyMessage, messageTooLong, missingEntry, unavailable, invalidStore
     case emptyExport, pdfLayout, invalidTimestamp
@@ -47,7 +101,7 @@ enum LogError: LocalizedError {
         case .staleStore: return "The saved log changed. Retry loading it before making changes."
         case .storageUnavailable: return "The saved log could not be verified. Retry while your device is unlocked."
         case .writeFailed: return "The change was not saved. Your previous log is intact; try again."
-        case .commitUncertain: return "The save could not be confirmed. Reload and check the saved log before trying again."
+        case .commitUncertain: return "The storage update could not be confirmed. Reload and check the saved log before trying again."
         case .protectedDataLocked: return "Device data is locked. Unlock and reopen the log to check its saved state."
         case .staleSession: return "This session ended. Reopen the log before making changes."
         case .invalidTimestamp: return "Choose a valid date and time."
@@ -91,6 +145,62 @@ enum Timestamp {
         formatter.timeZone = timeZone
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
+        return formatter.string(from: date)
+    }
+
+    static func clock(_ date: Date, locale: Locale, calendar: Calendar,
+                      timeZone: TimeZone) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.timeZone = timeZone
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return formatter.string(from: date)
+    }
+
+    static func day(_ date: Date, locale: Locale, calendar: Calendar,
+                    timeZone: TimeZone) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.timeZone = timeZone
+        formatter.dateStyle = .full
+        formatter.timeStyle = .none
+        return formatter.string(from: date)
+    }
+
+    static func dayTitle(_ date: Date, now: Date, locale: Locale,
+                         calendar: Calendar, timeZone: TimeZone) -> String {
+        var local = calendar
+        local.timeZone = timeZone
+        if local.isDate(date, inSameDayAs: now) { return "Today" }
+        if let yesterday = local.date(byAdding: .day, value: -1, to: local.startOfDay(for: now)),
+           local.isDate(date, inSameDayAs: yesterday) { return "Yesterday" }
+        return day(date, locale: locale, calendar: calendar, timeZone: timeZone)
+    }
+
+    static func selectionLabel(_ date: Date, locale: Locale, calendar: Calendar,
+                               timeZone: TimeZone) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.timeZone = timeZone
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .long
+        return formatter.string(from: date)
+    }
+
+    static func spoken(_ date: Date, locale: Locale, calendar: Calendar,
+                       timeZone: TimeZone) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.timeZone = timeZone
+        formatter.dateStyle = .full
+        // Include the zone and seconds so repeated fall-back times can be
+        // distinguished by VoiceOver while the visual clock stays compact.
+        formatter.timeStyle = .long
         return formatter.string(from: date)
     }
 

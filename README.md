@@ -7,8 +7,9 @@ Contact [contact@smithsoftware.org](mailto:contact@smithsoftware.org).
 **Do not use it for sensitive information.** This development candidate implements
 authenticated storage and migration, protected-data coordination and
 inactive-scene covers. Independent security review, integrated native
-qualification and physical-device acceptance remain pending. Treat every shared file
-as readable by its recipient. All entries are selected by default.
+qualification of the current revision and physical-device acceptance remain
+required. Treat every exported file as readable by its recipient. Exports
+start with no records selected.
 
 ## Development
 
@@ -38,13 +39,15 @@ See the [security policy](SECURITY.md), [roadmap](ROADMAP.md),
 1. Enter a short message in the bottom field and press **+** or Done. TimeTrace
    trims whitespace, converts line breaks to spaces and limits a message to
    280 Swift characters and 4,096 UTF-8 bytes.
-2. Tap a row to edit the message or local timestamp. Correcting a time reorders
-   the newest-first list. Reset restores the original creation instant.
+2. Tap a row to edit the message or local timestamp. The newest-first timeline
+   groups by local calendar day. Correcting a time can move it to another day.
+   Reset restores the original creation instant.
    Cancel discards changes. Creation time and identity stay fixed.
 3. Swipe left, tap Delete and confirm. VoiceOver also offers a Delete action.
-4. Choose Export, check the selected entries and choose one format. **All
-   entries start selected.** Tap Share file and choose a destination. A
-   recipient or cloud service can keep a copy even after local deletion.
+4. Choose Export, deliberately select entries or use Select all, and choose
+   one format. Read the warning and tap Share readable file to choose a
+   destination. A recipient or service can read and keep a copy even after
+   local deletion.
 
 ## Storage and privacy
 
@@ -76,12 +79,15 @@ upgrades can find previously saved logs and clean up old temporary exports.
 - The app covers inactive app windows, including presented sheets, with a
   neutral view. Protected-data loss revokes the current editing/sharing session,
   clears accessible decrypted entries and unsaved drafts, and attempts to remove
-  in-flight local exports. It reopens authenticated storage on confirmed unlock.
+  in-flight local exports. A confirmed unlock revokes any unlatched session
+  and reopens authenticated storage, including after a missed lock signal.
   Ordinary inactive transitions alone do not discard drafts. iOS screenshots,
   third-party keyboards, share destinations and physical memory erasure are
   outside this protection. Device behavior still requires acceptance testing.
 - Temporary exports use a unique folder under `MomentLineExports`. The app
-  attempts cleanup on dismissal and at launch. Copies shared elsewhere are
+  attempts cleanup on dismissal, lock and launch; failed known removals and
+  abandoned-file sweeps retry at activation or unlock without deleting live
+  shares. Copies shared elsewhere are
   outside its control. Deletion provides no forensic erasure guarantee.
 - The app has no account, networking, analytics, ads or tracking integrations.
   Keyboards and share destinations may handle data independently. The privacy

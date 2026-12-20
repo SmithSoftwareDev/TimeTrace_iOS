@@ -1,7 +1,7 @@
 # TimeTrace design goals
 
-These goals describe future work. The current app uses a flat list.
-Use original artwork and native system typography.
+These goals guide the Phase C implementation and the physical acceptance
+checks. Use original artwork and native system typography.
 
 ## Timeline
 
@@ -10,7 +10,8 @@ Use original artwork and native system typography.
 - Keep the navigation title compact with a trailing, accessible export action.
 - Group by editable event timestamp using the current local calendar and time
   zone. Show the newest day and entry first, with a deterministic UUID
-  tie-break. Recompute day headers after midnight, edits and zone changes.
+  tie-break. Use Today and Yesterday headings relative to the current local
+  day, otherwise a full date. Refresh after midnight, edits and zone changes.
 - Pair a compact local time column with a wrapping message. At accessibility
   sizes stack the fields. Provide full spoken dates and times.
 - Keep the bottom composer reachable above the keyboard and safe area.
@@ -24,8 +25,11 @@ and reset to the original creation time. Preserve the exact instant on
 message-only edits. Test daylight saving transitions and changes between
 time zones. Keep swipe deletion with confirmation and a VoiceOver action.
 
-Require deliberate selection, offer Select All, and warn that recipients
-can read and retain exported files. Support Markdown, JSON, plain text and PDF
+Start each export sheet empty, require deliberate selection, offer Select
+all and Deselect all, and warn before generation that recipients can read
+and retain exported files. Newly added entries are not silently selected.
+Show full local dates and zone-bearing times in selection rows, so entries
+with the same visible timeline clock remain distinguishable. Support Markdown, JSON, plain text and PDF
 through the system share sheet. Export the selected messages and their current
 event timestamps oldest first, in UTC. Omit IDs and the separate creation field.
 

@@ -64,7 +64,8 @@ final class AppPrivacyCoordinator: ObservableObject {
     let store: LogStore
     private let center: NotificationCenter
     private let scenes: @MainActor () -> [UIWindowScene]
-    private let sweepExports: @MainActor () -> Void
+    private let sweepExports: @MainActor () -> Bool
+    private var needsExportSweep = true
     private var observers: [NSObjectProtocol] = []
     private var deactivating: Set<ObjectIdentifier> = []
     private var presentedSessions: [ObjectIdentifier: UUID] = [:]
@@ -72,12 +73,12 @@ final class AppPrivacyCoordinator: ObservableObject {
     init(store: LogStore? = nil, center: NotificationCenter = .default,
          scenes: @escaping @MainActor () -> [UIWindowScene] = {
              UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-         }, sweepExports: @escaping @MainActor () -> Void = { ExportFiles.removeAbandonedFiles() }) {
+         }, sweepExports: @escaping @MainActor () -> Bool = { ExportFiles.removeAbandonedFiles() }) {
         self.store = store ?? LogStore()
         self.center = center
         self.scenes = scenes
         self.sweepExports = sweepExports
-        sweepExports()
+        retryAbandonedExportSweep()
         observe(UIApplication.protectedDataWillBecomeUnavailableNotification) { coordinator, _ in
             // Cover now, before the SwiftUI update/dismissal pass.
             for scene in coordinator.scenes() {
@@ -130,9 +131,24 @@ final class AppPrivacyCoordinator: ObservableObject {
     /// protected-data transition. An ordinary button retry cannot do this.
     func reconcile(confirmedUnlock: Bool = false) {
         let wasLocked = store.protectedDataLocked
+        // Cover first even when the earlier will-lock signal was missed.
+        // The new session must acknowledge its own mounted content tree.
+        if confirmedUnlock {
+            for scene in scenes() {
+                for window in scene.windows { SceneWindowShield.cover(window) }
+            }
+        }
         store.reconcileProtectedData(confirmedUnlock: confirmedUnlock)
-        if wasLocked && !store.protectedDataLocked { sweepExports() }
+        if wasLocked || confirmedUnlock { needsExportSweep = true }
+        retryAbandonedExportSweep()
         refreshWindows()
+    }
+
+    private func retryAbandonedExportSweep() {
+        // An unsuccessful sweep stays pending until a later active/unlock
+        // reconciliation. Never sweep the root under a live native share.
+        guard needsExportSweep, !store.protectedDataLocked, !store.hasRegisteredExports else { return }
+        needsExportSweep = !sweepExports()
     }
 
     private func refresh(window: UIWindow, scene: UIWindowScene) {

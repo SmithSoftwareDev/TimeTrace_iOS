@@ -61,7 +61,9 @@ permission prompts. Never log security material or personal content.
 Validate legacy v1 and v2 records in a bounded migration. Preserve all IDs,
 messages, creation instants, corrections and ordering. Seal and authenticate
 the candidate before replacing the same logical file. Avoid plaintext staging
-or rollback copies. Failed writes must preserve the previous file.
+or rollback copies. Confirmed failed writes must preserve the previous file.
+After an unconfirmed migration replacement, report uncertainty and leave the
+pending marker for authenticated recovery; never promise unchanged bytes.
 
 Keep durable, device-only, non-synchronizing migration state in the Keychain.
 Reconcile interruptions across key creation, sealing, file replacement and
@@ -78,15 +80,19 @@ requires an explicit irreversible warning and confirmation outside quick entry.
 
 Cover all inactive scenes and sheets with a neutral placeholder. On loss of
 protected data, prevent mutation and sharing, invalidate stale work and clear
-accessible decrypted state. Reload safely on unlock. Retain drafts after
-ordinary write failure. Avoid claims of screenshot prevention or zeroization.
+accessible decrypted state. A confirmed unlock revokes any unlatched session
+before authenticated reload, even if a preceding lock signal was missed.
+Retain drafts after ordinary write failure. Avoid claims of screenshot prevention or zeroization.
 
-Markdown, JSON, text and PDF exports are readable by design. All entries
-currently start selected. Require deliberate selection and an explicit warning
-before release. Include only selected messages and current event timestamps.
-Keep keys, UUIDs and separate creation fields private. Use random temporary
-subdirectories, complete file protection and best-effort cleanup on dismissal,
-failure and relaunch. External destinations can retain copies.
+Markdown, JSON, text and PDF exports are readable by design. Each new export
+sheet starts with no records selected. Require deliberate selection and show
+a readable-file warning before generation. Verify the current session and
+registered file before handing its URL to the activity controller. Include
+only selected messages and current event timestamps. Keep keys, UUIDs and
+separate creation fields private. Use random temporary subdirectories,
+complete file protection and best-effort cleanup on dismissal, failure,
+activation, unlock and relaunch. Retry unsuccessful app-owned cleanup without
+deleting live shares. External destinations can retain copies.
 
 ## Required evidence
 
@@ -95,7 +101,8 @@ failure and relaunch. External destinations can retain copies.
   files, temporary storage and diagnostics outside intentional exports.
 - Reject wrong, missing, inaccessible and wrong-length keys, unsupported
   versions, truncation and changes to header, nonce, ciphertext or tag.
-  Confirm unchanged bytes on errors and no automatic key replacement.
+  Confirm unchanged bytes on read or confirmed noncommit errors and no
+  automatic key replacement. Verify post-replacement uncertainty separately.
 - Exercise v1 and v2 upgrades, interruption at each migration and journal boundary,
   failed replacement, stale or missing state, replay of a previously valid file,
   failed finalization, concurrency and low storage.

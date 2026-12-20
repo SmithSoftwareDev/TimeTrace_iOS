@@ -17,7 +17,10 @@ review and physical acceptance. See [SECURITY.md](../SECURITY.md).
   mutate or prepare an export after unlock. Inactive scenes alone retain drafts.
 - An ordinary retry never clears a latched lock. Reopen only on a confirmed
   did-become-available notification with a true OS predicate, or on activation
-  after observing an unavailable-to-available transition. If an early signal
+  after observing an unavailable-to-available transition. A confirmed unlock
+  conservatively revokes an unlatched session before reload because a missed
+  lock and a duplicate did-unlock notification have indistinguishable
+  payloads. Ordinary retry cannot refresh a healthy session. If an early signal
   was received but the subsequent unlock cannot be established, fail closed.
   This may require locking/unlocking the device again. Authenticate existing
   storage; do not reset on failure. Recheck availability after loading or a
@@ -25,10 +28,13 @@ review and physical acceptance. See [SECURITY.md](../SECURITY.md).
 - Keep registered temporary export files in the store, keyed by unique file
   URL. Check selected IDs against current records, authenticate the exact file
   against the committed marker and cached records, and recheck state after
-  export generation. On lock drop the registry and attempt each cleanup;
-  retry abandoned-file removal on unlock and at launch. Delayed share
-  completions clean only their registered URL, never a newer share. No
-  guarantee is made about copies already handed to external destinations.
+  export generation. Recheck the active app/session and registered file again
+  before constructing the native activity controller. On lock drop the live
+  registry and attempt each cleanup. Retain failed removals in a pending
+  queue; retry on activation/unlock, and retry failed abandoned-file sweeps
+  only when no live shares are registered. Delayed share completions remove
+  only their registered URL, never a newer share. No guarantee is made about
+  copies already handed to external destinations.
 - Integrity or ambiguous-commit failures revoke the editing/sharing session
   and remove registered exports. The last published snapshot is retained in
   memory for the failed-write contract, but the UI exposes only the retry
@@ -45,7 +51,9 @@ Reapply on newly visible windows and scene transitions. Inactive scenes stay
 covered even if another scene activates. The cover is accessibility-modal and
 blocks interaction. SwiftUI also replaces the locked root and shields the
 inactive root. After lock, keep the window covers until a marker in the new
-content tree acknowledges the current session in that specific scene.
+content tree acknowledges the current session in that specific scene. A new
+probe is not proof that all old native presentations have finished dismissal;
+verify rapid transitions with presented sheets on actual hardware.
 
 These measures are intended to obscure app-owned inactive/locked windows.
 They do not prevent screenshots in an active app, control the system keyboard

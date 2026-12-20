@@ -173,12 +173,17 @@ struct LogDisk {
         // Verify before replacing the legacy file. No plaintext staging.
         let expectedEntries = try reopen(sealed, key: key, expected: expected)
         guard try readFile() == data else { throw LogError.inconsistentStore }
-        try replaceFile(sealed, file)
-        guard let committed = try readFile() else { throw LogError.missingStore }
-        let actual = try reopen(committed, key: key, expected: expected)
-        guard actual == expectedEntries else { throw LogError.inconsistentStore }
-        try secrets.replaceMarker(.committed(SecureLogCodec.digest(committed)), replacing: marker)
-        return actual
+        // After the replacement is attempted, failure is no longer proof
+        // that the previous file is intact. Leave the pending marker for
+        // authenticated recovery and never promise the file was unchanged.
+        do {
+            try replaceFile(sealed, file)
+            guard let committed = try readFile() else { throw LogError.missingStore }
+            let actual = try reopen(committed, key: key, expected: expected)
+            guard actual == expectedEntries else { throw LogError.inconsistentStore }
+            try secrets.replaceMarker(.committed(SecureLogCodec.digest(committed)), replacing: marker)
+            return actual
+        } catch { throw LogError.commitUncertain }
     }
 
     /// Check the exact current file and Keychain marker and require the record
@@ -258,11 +263,18 @@ final class LogStore: ObservableObject {
     private let makeDisk: () throws -> LogDisk
     private var disk: LogDisk?
     private var exports: [URL: ShareFile] = [:]
+    // Failed removals are kept separately from live shares and retried.
+    private var pendingExportCleanup: [URL: ShareFile] = [:]
+    private let removeExport: @MainActor (ShareFile) -> Bool
     private var observedUnavailable = false
 
+    var hasRegisteredExports: Bool { !exports.isEmpty }
+
     init(dataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
+         removeExport: @escaping @MainActor (ShareFile) -> Bool = { $0.cleanup() },
          makeDisk: @escaping () throws -> LogDisk = { try LogDisk.live() }) {
         self.dataAvailable = dataAvailable
+        self.removeExport = removeExport
         self.makeDisk = makeDisk
         reload()
     }
@@ -289,6 +301,13 @@ final class LogStore: ObservableObject {
             protectedDataWillBecomeUnavailable()
             return
         }
+        // A confirmed did-unlock is evidence that protected data became
+        // unavailable, even if we missed the will-lock signal while suspended.
+        // Duplicate signals cannot be reliably distinguished from a missed
+        // cycle; conservatively revoke any unlatched session before reopening.
+        if confirmedUnlock && !protectedDataLocked {
+            protectedDataWillBecomeUnavailable()
+        }
         if protectedDataLocked {
             // Never reopen on a still-true pre-lock OS query. A did-unlock
             // notification, or a witnessed false -> true transition at
@@ -298,6 +317,7 @@ final class LogStore: ObservableObject {
             protectedDataLocked = false
             reload()
         }
+        retryPendingExportCleanup()
     }
 
     private func requireProtectedData() throws {
@@ -311,10 +331,24 @@ final class LogStore: ObservableObject {
         guard !loadFailed, disk != nil else { throw LogError.unavailable }
     }
 
+    private func queueExportCleanup(_ file: ShareFile) {
+        pendingExportCleanup[file.id] = file
+    }
+
+    private func retryPendingExportCleanup() {
+        for file in Array(pendingExportCleanup.values) {
+            // Never delete a registered live share. The registry and retry
+            // queue are disjoint; the guard also protects future callers.
+            guard exports[file.id] == nil else { continue }
+            if removeExport(file) { pendingExportCleanup.removeValue(forKey: file.id) }
+        }
+    }
+
     private func cleanupExports() {
         let files = Array(exports.values)
         exports.removeAll()
-        for file in files { file.cleanup() }
+        for file in files { queueExportCleanup(file) }
+        retryPendingExportCleanup()
     }
 
     /// Keep the last successfully published snapshot for the failed-write
@@ -332,6 +366,9 @@ final class LogStore: ObservableObject {
     func reload() {
         do {
             try requireProtectedData()
+            // UI retry is recovery, not an unlatched refresh of a healthy
+            // session (which might replace state under existing sheets).
+            guard disk == nil || loadFailed else { return }
             let candidate = try makeDisk()
             try requireProtectedData()
             let loaded = try candidate.load()
@@ -426,22 +463,40 @@ final class LogStore: ObservableObject {
                 throw error
             }
             try requireAccess(session: session)
-            let file = try ExportFiles.make(entries: chosen, format: format)
+            retryPendingExportCleanup()
+            let file = try ExportFiles.make(entries: chosen, format: format) { failedFile in
+                queueExportCleanup(failedFile)
+            }
             produced = file
             try requireAccess(session: session)
             exports[file.id] = file
             return file
         } catch {
-            produced?.cleanup()
+            if let produced {
+                queueExportCleanup(produced)
+                retryPendingExportCleanup()
+            }
             if !dataAvailable() { protectedDataWillBecomeUnavailable() }
             if protectedDataLocked { throw LogError.protectedDataLocked }
             throw error
         }
     }
 
+    /// The native activity controller is constructed on a later UI turn.
+    /// Recheck the protected-data latch, session and live registry before
+    /// handing the readable URL to UIKit, not merely when generating it.
+    func canHandoffExport(_ file: ShareFile, session: UUID) -> Bool {
+        do { try requireAccess(session: session) }
+        catch { return false }
+        return exports[file.id] != nil && FileManager.default.fileExists(atPath: file.url.path)
+    }
+
     /// A delayed share callback can clean only its own registered file.
     /// Lock invalidation already removed any pre-lock files from the registry.
     func finishExport(_ file: ShareFile) {
-        exports.removeValue(forKey: file.id)?.cleanup()
+        if let registered = exports.removeValue(forKey: file.id) {
+            queueExportCleanup(registered)
+        }
+        retryPendingExportCleanup()
     }
 }

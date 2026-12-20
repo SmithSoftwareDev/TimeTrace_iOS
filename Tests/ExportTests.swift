@@ -7,6 +7,66 @@ final class ExportTests: XCTestCase {
     private let early = LogEntry(createdAt: Date(timeIntervalSince1970: 0), message: "12ft")
     private let late = LogEntry(createdAt: Date(timeIntervalSince1970: 60), message: "13ft")
 
+    func testExportSelectionLabelsDistinguishDaysAndRepeatedLocalTimes() throws {
+        let iso = ISO8601DateFormatter()
+        let chicago = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let calendar = Calendar(identifier: .gregorian)
+        let locale = Locale(identifier: "en_US")
+        let first = try XCTUnwrap(iso.date(from: "2024-11-03T06:30:00Z"))
+        let repeated = try XCTUnwrap(iso.date(from: "2024-11-03T07:30:00Z"))
+        let followingDay = try XCTUnwrap(iso.date(from: "2024-11-04T07:30:00Z"))
+        func label(_ date: Date) -> String {
+            Timestamp.selectionLabel(date, locale: locale, calendar: calendar, timeZone: chicago)
+        }
+        let clocks = [first, repeated, followingDay].map {
+            Timestamp.clock($0, locale: locale, calendar: calendar, timeZone: chicago)
+        }
+        XCTAssertEqual(Set(clocks).count, 1)
+        XCTAssertEqual(Set([first, repeated, followingDay].map(label)).count, 3)
+    }
+
+    func testExportSelectionStartsEmptyAndDoesNotAutoSelectNewRecords() {
+        var selection = ExportSelection()
+        XCTAssertTrue(selection.liveIDs(in: [early, late]).isEmpty)
+        selection.toggle(early.id, in: [early])
+        XCTAssertEqual(selection.liveIDs(in: [early, late]), [early.id])
+        selection.reconcile(with: [late])
+        XCTAssertTrue(selection.ids.isEmpty)
+        selection.toggle(early.id, in: [late])
+        XCTAssertTrue(selection.ids.isEmpty)
+    }
+
+    func testExportSelectAllIsExplicitAndDeselectsOnlyCurrentIDs() {
+        var selection = ExportSelection()
+        selection.toggleAll(in: [early, late])
+        XCTAssertEqual(selection.ids, [early.id, late.id])
+        let newer = LogEntry(message: "New synthetic")
+        XCTAssertEqual(selection.liveIDs(in: [early, late, newer]), [early.id, late.id])
+        selection.toggleAll(in: [late, newer])
+        XCTAssertEqual(selection.ids, [late.id, newer.id])
+        selection.toggleAll(in: [late, newer])
+        XCTAssertTrue(selection.ids.isEmpty)
+        selection.toggleAll(in: [])
+        XCTAssertTrue(selection.ids.isEmpty)
+    }
+
+    @MainActor
+    func testDeliberateSelectionExportsOnlyLiveChosenRecord() async throws {
+        var selection = ExportSelection()
+        let entries = [early, late]
+        XCTAssertThrowsError(try Exporter.data(for: entries.filter {
+            selection.liveIDs(in: entries).contains($0.id)
+        }, format: .text))
+        selection.toggle(late.id, in: entries)
+        let selected = selection.liveIDs(in: entries)
+        let data = try Exporter.data(for: entries.filter { selected.contains($0.id) }, format: .text)
+        let result = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertTrue(result.contains(late.message))
+        XCTAssertFalse(result.contains(early.message))
+        selection.clear()
+        XCTAssertTrue(selection.liveIDs(in: entries).isEmpty)
+    }
+
     @MainActor
     func testMarkdownIsChronologicalAndEscapesMarkup() async throws {
         let markup = LogEntry(createdAt: early.createdAt, message: "*bold* <tag> [x](url)")
