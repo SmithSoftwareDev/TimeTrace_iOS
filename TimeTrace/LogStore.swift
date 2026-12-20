@@ -2,6 +2,7 @@
 import Foundation
 import Combine
 import CryptoKit
+import UIKit
 
 /// A single transaction lock covers all disk instances in this process.
 /// The app has no extensions/shared containers or other writers.
@@ -180,28 +181,87 @@ struct LogDisk {
 }
 
 /// Serialized on the main actor; publish changes only after disk writes succeed.
+/// A protected-data loss revokes the current session, drops accessible records
+/// and all registered temporary exports, and forbids reads/writes until recovery.
 @MainActor
 final class LogStore: ObservableObject {
     @Published private(set) var entries: [LogEntry] = []
     @Published private(set) var loadFailed = false
     @Published private(set) var loadError: String?
+    @Published private(set) var protectedDataLocked = false
+    @Published private(set) var sessionID = UUID()
+    private let dataAvailable: @MainActor () -> Bool
     private let makeDisk: () throws -> LogDisk
     private var disk: LogDisk?
+    private var exports: [URL: ShareFile] = [:]
+    private var observedUnavailable = false
 
-    init(makeDisk: @escaping () throws -> LogDisk = { try LogDisk.live() }) {
+    init(dataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
+         makeDisk: @escaping () throws -> LogDisk = { try LogDisk.live() }) {
+        self.dataAvailable = dataAvailable
         self.makeDisk = makeDisk
         reload()
     }
 
+    /// The will-lock signal is authoritative even if the OS query still reads
+    /// true. A later ordinary retry must never clear this latch.
+    func protectedDataWillBecomeUnavailable() {
+        if !dataAvailable() { observedUnavailable = true }
+        if !protectedDataLocked {
+            protectedDataLocked = true
+            sessionID = UUID()
+        }
+        disk = nil
+        entries = []
+        loadFailed = true
+        loadError = LogError.protectedDataLocked.localizedDescription
+        let files = Array(exports.values)
+        exports.removeAll()
+        for file in files { file.cleanup() }
+    }
+
+    /// Called only for the did-unlock notification or a new active scene.
+    /// Re-check the OS before opening anything, even after an unlock signal.
+    func reconcileProtectedData(confirmedUnlock: Bool = false) {
+        guard dataAvailable() else {
+            protectedDataWillBecomeUnavailable()
+            return
+        }
+        if protectedDataLocked {
+            // Never reopen on a still-true pre-lock OS query. A did-unlock
+            // notification, or a witnessed false -> true transition at
+            // activation, is needed to clear the latch.
+            guard confirmedUnlock || observedUnavailable else { return }
+            observedUnavailable = false
+            protectedDataLocked = false
+            reload()
+        }
+    }
+
+    private func requireProtectedData() throws {
+        if !dataAvailable() { protectedDataWillBecomeUnavailable() }
+        guard !protectedDataLocked else { throw LogError.protectedDataLocked }
+    }
+
+    private func requireAccess(session: UUID) throws {
+        try requireProtectedData()
+        if session != sessionID { throw LogError.staleSession }
+        guard !loadFailed, disk != nil else { throw LogError.unavailable }
+    }
+
     func reload() {
         do {
+            try requireProtectedData()
             let candidate = try makeDisk()
+            try requireProtectedData()
             let loaded = try candidate.load()
+            try requireProtectedData()
             disk = candidate
             entries = loaded
             loadFailed = false
             loadError = nil
         } catch {
+            if !dataAvailable() { protectedDataWillBecomeUnavailable(); return }
             disk = nil
             entries = []
             loadFailed = true
@@ -209,16 +269,21 @@ final class LogStore: ObservableObject {
         }
     }
 
-    private func commit(_ next: [LogEntry]) throws {
-        guard !loadFailed, let disk else { throw LogError.unavailable }
+    private func commit(_ next: [LogEntry], session: UUID) throws {
+        try requireAccess(session: session)
+        guard let disk else { throw LogError.unavailable }
         let ordered = LogEntry.chronological(next)
         do {
             try disk.save(ordered, replacing: entries)
+            // If the OS locked during the atomic write, do not expose the
+            // decrypted result. It may already be committed; reload on unlock.
+            try requireAccess(session: session)
             entries = ordered
         } catch {
-            // An ordinary failed replacement retains the draft and published
-            // entries. Integrity or key failures require an explicit reload.
-            if let issue = error as? LogError {
+            if !dataAvailable() { protectedDataWillBecomeUnavailable() }
+            // Ordinary write failure retains the draft and published entries;
+            // integrity or key failures require explicit reload.
+            if let issue = error as? LogError, !protectedDataLocked {
                 switch issue {
                 case .invalidStore, .missingKey, .invalidKey, .keyUnavailable,
                      .authenticationFailed, .inconsistentStore, .missingStore, .staleStore:
@@ -228,17 +293,20 @@ final class LogStore: ObservableObject {
                 default: break
                 }
             }
+            if protectedDataLocked { throw LogError.protectedDataLocked }
             throw error
         }
     }
 
-    func add(_ message: String, at date: Date = Date()) throws {
+    func add(_ message: String, at date: Date = Date(), session: UUID) throws {
+        try requireAccess(session: session)
         let value = try MessageRules.validate(message)
         guard date.timeIntervalSinceReferenceDate.isFinite else { throw LogError.invalidTimestamp }
-        try commit(entries + [LogEntry(createdAt: date, message: value)])
+        try commit(entries + [LogEntry(createdAt: date, message: value)], session: session)
     }
 
-    func edit(_ id: UUID, message: String, timestamp: Date? = nil) throws {
+    func edit(_ id: UUID, message: String, timestamp: Date? = nil, session: UUID) throws {
+        try requireAccess(session: session)
         let value = try MessageRules.validate(message)
         var next = entries
         guard let index = next.firstIndex(where: { $0.id == id }) else {
@@ -249,13 +317,42 @@ final class LogStore: ObservableObject {
             guard timestamp.timeIntervalSinceReferenceDate.isFinite else { throw LogError.invalidTimestamp }
             next[index].timestamp = timestamp
         }
-        try commit(next)
+        try commit(next, session: session)
     }
 
-    func delete(_ id: UUID) throws {
+    func delete(_ id: UUID, session: UUID) throws {
+        try requireAccess(session: session)
         guard entries.contains(where: { $0.id == id }) else {
             throw LogError.missingEntry
         }
-        try commit(entries.filter { $0.id != id })
+        try commit(entries.filter { $0.id != id }, session: session)
+    }
+
+    /// Sharing always uses the current authenticated record set, not a sheet's
+    /// stale copy. Each view must pass its captured session ID.
+    func makeExport(selected: Set<UUID>, format: ExportFormat, session: UUID) throws -> ShareFile {
+        try requireAccess(session: session)
+        let chosen = entries.filter { selected.contains($0.id) }
+        guard !chosen.isEmpty else { throw LogError.emptyExport }
+        guard chosen.count == selected.count else { throw LogError.missingEntry }
+        var produced: ShareFile?
+        do {
+            let file = try ExportFiles.make(entries: chosen, format: format)
+            produced = file
+            try requireAccess(session: session)
+            exports[file.id] = file
+            return file
+        } catch {
+            produced?.cleanup()
+            if !dataAvailable() { protectedDataWillBecomeUnavailable() }
+            if protectedDataLocked { throw LogError.protectedDataLocked }
+            throw error
+        }
+    }
+
+    /// A delayed share callback can clean only its own registered file.
+    /// Lock invalidation already removed any pre-lock files from the registry.
+    func finishExport(_ file: ShareFile) {
+        exports.removeValue(forKey: file.id)?.cleanup()
     }
 }
