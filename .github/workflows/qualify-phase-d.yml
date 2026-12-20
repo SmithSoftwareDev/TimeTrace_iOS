@@ -1,0 +1,32 @@
+name: TimeTrace Phase D device build qualification
+on:
+  push:
+    branches: [ci/qualify-phase-d]
+    paths: [.github/workflows/qualify-phase-d.yml]
+permissions:
+  contents: read
+concurrency:
+  group: timetrace-phase-d-device-qualification
+  cancel-in-progress: false
+jobs:
+  unsigned-device:
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.private == false && github.ref == 'refs/heads/ci/qualify-phase-d' }}
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout qualification harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+      - name: Checkout exact approved app revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2653e46677e2593613b437cf8a265f760bffc656
+          path: source
+          persist-credentials: false
+      - name: Build and verify unsigned device package, no upload
+        shell: bash
+        run: |
+          bash "$GITHUB_WORKSPACE/harness/.github/ci/build-device.sh" "$GITHUB_WORKSPACE/source" "$RUNNER_TEMP/timetrace-phase-d"
