@@ -8,7 +8,8 @@ struct ExportView: View {
     let session: UUID
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
-    @State private var selection: Set<UUID>
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var selection = ExportSelection()
     @State private var format: ExportFormat = .markdown
     @State private var share: ShareFile?
     @State private var activeFile: ShareFile?
@@ -17,7 +18,7 @@ struct ExportView: View {
     init(store: LogStore, session: UUID) {
         self.store = store
         self.session = session
-        _selection = State(initialValue: Set(store.entries.map(\.id)))
+        // Every newly presented sheet starts with no records selected.
     }
 
     private var entries: [LogEntry] {
@@ -30,7 +31,14 @@ struct ExportView: View {
             !store.protectedDataLocked && !store.loadFailed
     }
 
+    private var background: Color {
+        colorScheme == .dark ? .black : Color(uiColor: .systemBackground)
+    }
+
     var body: some View {
+        let visibleEntries = entries
+        let selected = selection.liveIDs(in: visibleEntries)
+        let allSelected = !visibleEntries.isEmpty && selected.count == visibleEntries.count
         NavigationStack {
             List {
                 Section("Format") {
@@ -41,31 +49,32 @@ struct ExportView: View {
                     }
                 }
                 Section {
-                    Button(selection.count == entries.count ? "Deselect all" : "Select all") {
+                    Button(allSelected ? "Deselect all" : "Select all") {
                         guard canInteract else { return }
-                        selection = selection.count == entries.count ? [] : Set(entries.map(\.id))
+                        selection.toggleAll(in: entries)
                     }
-                    ForEach(Array(entries.reversed())) { entry in
+                    .disabled(!canInteract || visibleEntries.isEmpty || activeFile != nil)
+                    ForEach(Array(visibleEntries.reversed())) { entry in
                         Button {
-                            guard canInteract else { return }
-                            if selection.contains(entry.id) { selection.remove(entry.id) }
-                            else { selection.insert(entry.id) }
+                            guard canInteract, activeFile == nil else { return }
+                            selection.toggle(entry.id, in: entries)
                         } label: {
                             HStack(alignment: .top, spacing: 12) {
-                                Image(systemName: selection.contains(entry.id) ?
+                                Image(systemName: selected.contains(entry.id) ?
                                       "checkmark.circle.fill" : "circle")
                                     .font(.title3)
-                                    .foregroundStyle(selection.contains(entry.id) ? Color.accentColor : Color.secondary)
+                                    .foregroundStyle(selected.contains(entry.id) ? Color.accentColor : Color.secondary)
                                     .accessibilityHidden(true)
-                                EntryRow(entry: entry)
+                                EntryRow(entry: entry, showsFullTimestamp: true)
                             }
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityAddTraits(selection.contains(entry.id) ? .isSelected : [])
+                        .accessibilityAddTraits(selected.contains(entry.id) ? .isSelected : [])
+                        .disabled(!canInteract || activeFile != nil)
                     }
                 } header: {
-                    Text("Entries (\(selection.count) selected)")
+                    Text("Entries (\(selected.count) selected)")
                 }
                 if let error {
                     Section {
@@ -73,6 +82,9 @@ struct ExportView: View {
                     }
                 }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(background)
             .navigationTitle("Export")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -83,22 +95,29 @@ struct ExportView: View {
             }
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 8) {
-                    Text("The file includes selected messages and UTC timestamps, oldest first.")
+                    Text("Exported files are not encrypted. Anyone with a copy can read and keep them.")
+                        .font(.footnote)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Selected messages and UTC timestamps, oldest first.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button(action: prepareShare) {
-                        Label("Share file", systemImage: "square.and.arrow.up")
+                        Label("Share readable file", systemImage: "square.and.arrow.up")
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!canInteract || selection.isEmpty || activeFile != nil)
+                    .disabled(!canInteract || selected.isEmpty || activeFile != nil)
                 }
                 .padding()
                 .background(.bar)
             }
             .sheet(item: $share, onDismiss: finishShare) { file in
-                ShareSheet(url: file.url) { message in
+                ShareSheet(url: file.url, authorize: {
+                    scenePhase == .active && UIApplication.shared.applicationState == .active &&
+                        store.canHandoffExport(file, session: session)
+                }) { message in
                     // The controller may complete after lock or dismissal.
                     // Cleanup only this file; never change a later sheet.
                     store.finishExport(file)
@@ -110,9 +129,12 @@ struct ExportView: View {
             }
         }
         .interactiveDismissDisabled(activeFile != nil && !store.protectedDataLocked)
+        .onChange(of: entries.map(\.id)) { _, _ in
+            selection.reconcile(with: entries)
+        }
         .onChange(of: store.sessionID) { _, newSession in
             guard newSession != session else { return }
-            selection.removeAll()
+            selection.clear()
             share = nil
             finishShare()
             error = nil
@@ -126,8 +148,11 @@ struct ExportView: View {
     private func prepareShare() {
         guard canInteract, activeFile == nil else { return }
         error = nil
+        selection.reconcile(with: entries)
+        let selected = selection.liveIDs(in: entries)
+        guard !selected.isEmpty else { return }
         do {
-            let file = try store.makeExport(selected: selection, format: format, session: session)
+            let file = try store.makeExport(selected: selected, format: format, session: session)
             activeFile = file
             share = file
         } catch {
@@ -144,9 +169,18 @@ struct ExportView: View {
 @MainActor
 private struct ShareSheet: UIViewControllerRepresentable {
     let url: URL
+    let authorize: @MainActor () -> Bool
     let finished: (String?) -> Void
 
-    func makeUIViewController(context: Context) -> UIActivityViewController {
+    func makeUIViewController(context: Context) -> UIViewController {
+        // SwiftUI can create this controller after the preparation callback.
+        // Do not give UIKit a readable URL from an ended or inactive session.
+        guard authorize() else {
+            let placeholder = UIViewController()
+            placeholder.view.backgroundColor = .systemBackground
+            Task { @MainActor in finished("The share session ended. Select entries and try again.") }
+            return placeholder
+        }
         let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
         controller.completionWithItemsHandler = { _, _, _, error in
             Task { @MainActor in
@@ -156,5 +190,5 @@ private struct ShareSheet: UIViewControllerRepresentable {
         return controller
     }
 
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}
 }

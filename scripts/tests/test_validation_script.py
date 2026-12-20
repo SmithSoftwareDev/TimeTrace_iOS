@@ -47,7 +47,29 @@ JOURNAL_METHODS = (
     "testDefiniteReplacementFailureRetainsPublishedSnapshotAndSession",
     "testExportReauthenticatesAndIntegrityFailureRevokesPendingShares",
 )
-CURRENT = BASELINE + ["TimeTraceTests/LogTests/" + method for method in STORAGE_METHODS + PRIVACY_METHODS + JOURNAL_METHODS]
+SECURITY_REVIEW_METHODS = (
+    "testConfirmedUnlockWithoutObservedLockRevokesSessionAndExports",
+    "testFailedExportCleanupRetriesWithoutDeletingLiveShare",
+    "testFailedAbandonedSweepWaitsForLiveSharesAndRetries",
+    "testHealthyRetryCannotRefreshUnderExistingSheet",
+    "testMigrationPostReplacementFailureReportsUncertainty",
+)
+TIMELINE_METHODS = (
+    "testTimelineUsesCorrectedDayAndStableNewestFirstOrder",
+    "testTimelineRegroupsAtLocalMidnightAndZoneChange",
+    "testTimelineSpringAndFallDSTDaysUseCalendarBoundaries",
+    "testDayHeaderUpdatesAtMidnightWithoutChangingStoredDate",
+)
+EXPORT_SELECTION_METHODS = (
+    "testExportSelectionLabelsDistinguishDaysAndRepeatedLocalTimes",
+    "testExportSelectionStartsEmptyAndDoesNotAutoSelectNewRecords",
+    "testExportSelectAllIsExplicitAndDeselectsOnlyCurrentIDs",
+    "testDeliberateSelectionExportsOnlyLiveChosenRecord",
+)
+PRIOR_JOURNAL = BASELINE + ["TimeTraceTests/LogTests/" + method for method in STORAGE_METHODS + PRIVACY_METHODS + JOURNAL_METHODS]
+CURRENT = (PRIOR_JOURNAL
+           + ["TimeTraceTests/LogTests/" + method for method in SECURITY_REVIEW_METHODS + TIMELINE_METHODS]
+           + ["TimeTraceTests/ExportTests/" + method for method in EXPORT_SELECTION_METHODS])
 
 
 def current_tree():
@@ -165,6 +187,13 @@ fi
             for _, suite, method in (line.split("/") for line in previous)))))
         self.summary.write_text(json.dumps(dict(summary(), totalTestCount=len(previous),
                                                 passedTests=len(previous))))
+        self.assert_blocked()
+
+    def test_prior_journal_candidate_does_not_qualify_integrated_candidate(self):
+        self.tree.write_text(json.dumps(tree(*(case(method, suite=suite)
+            for _, suite, method in (line.split("/") for line in PRIOR_JOURNAL)))))
+        self.summary.write_text(json.dumps(dict(summary(), totalTestCount=len(PRIOR_JOURNAL),
+                                                passedTests=len(PRIOR_JOURNAL))))
         self.assert_blocked()
 
     def test_missing_xcresult_tree_blocks_success(self):

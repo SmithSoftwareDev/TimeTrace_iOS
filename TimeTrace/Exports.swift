@@ -108,8 +108,15 @@ struct ShareFile: Identifiable {
     let url: URL
     var id: URL { url }
 
-    func cleanup() {
-        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    @discardableResult
+    func cleanup() -> Bool {
+        do {
+            try FileManager.default.removeItem(at: url.deletingLastPathComponent())
+            return true
+        } catch let error as CocoaError where error.code == .fileNoSuchFile ||
+            error.code == .fileReadNoSuchFile {
+            return true // Already gone.
+        } catch { return false }
     }
 }
 
@@ -121,20 +128,30 @@ enum ExportFiles {
         )
     }
 
-    static func removeAbandonedFiles() {
-        try? FileManager.default.removeItem(at: root)
+    @discardableResult
+    static func removeAbandonedFiles() -> Bool {
+        do {
+            try FileManager.default.removeItem(at: root)
+            return true
+        } catch let error as CocoaError where error.code == .fileNoSuchFile ||
+            error.code == .fileReadNoSuchFile {
+            return true
+        } catch { return false }
     }
 
-    static func make(entries: [LogEntry], format: ExportFormat) throws -> ShareFile {
+    static func make(entries: [LogEntry], format: ExportFormat,
+                     onCleanupFailure: (ShareFile) -> Void = { _ in }) throws -> ShareFile {
         let data = try Exporter.data(for: entries, format: format)
         let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let url = folder.appendingPathComponent("TimeTrace.\(format.rawValue)")
+        let file = ShareFile(url: url)
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                    attributes: [.protectionKey: FileProtectionType.complete])
             try data.write(to: url, options: [.atomic, .completeFileProtection])
-            return ShareFile(url: url)
+            return file
         } catch {
-            try? FileManager.default.removeItem(at: folder)
+            if !file.cleanup() { onCleanupFailure(file) }
             throw error
         }
     }

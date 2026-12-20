@@ -1,24 +1,59 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import SwiftUI
 
+import UIKit
+import Combine
+
 struct EntryRow: View {
     let entry: LogEntry
+    let showsFullTimestamp: Bool
+
+    init(entry: LogEntry, showsFullTimestamp: Bool = false) {
+        self.entry = entry
+        self.showsFullTimestamp = showsFullTimestamp
+    }
+
     @Environment(\.locale) private var locale
+    @Environment(\.calendar) private var calendar
     @Environment(\.timeZone) private var zone
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var clock: some View {
+        Text(showsFullTimestamp
+             ? Timestamp.selectionLabel(entry.timestamp, locale: locale, calendar: calendar, timeZone: zone)
+             : Timestamp.clock(entry.timestamp, locale: locale, calendar: calendar, timeZone: zone))
+            .font(.subheadline.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: !showsFullTimestamp, vertical: showsFullTimestamp)
+    }
+
+    private var message: some View {
+        Text(entry.message)
+            .font(.body)
+            .foregroundStyle(.primary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(entry.message)
-                .font(.body)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text(Timestamp.display(entry.timestamp, locale: locale, timeZone: zone))
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+        Group {
+            if showsFullTimestamp || dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 5) {
+                    clock
+                    message
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    clock.frame(minWidth: 74, alignment: .leading)
+                    message
+                }
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .padding(.vertical, 5)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(entry.message))
+        .accessibilityValue(Text(Timestamp.spoken(entry.timestamp, locale: locale,
+                                                 calendar: calendar, timeZone: zone)))
         .privacySensitive()
     }
 }
@@ -28,6 +63,11 @@ struct ContentView: View {
     @ObservedObject var store: LogStore
     let session: UUID
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.calendar) private var calendar
+    @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var zone
+    @State private var referenceDate = Date()
     @State private var draft = ""
     @State private var editing: LogEntry?
     @State private var deleting: LogEntry?
@@ -37,6 +77,14 @@ struct ContentView: View {
 
     private var canInteract: Bool {
         scenePhase == .active && !store.protectedDataLocked && store.sessionID == session
+    }
+
+    private var timelineBackground: Color {
+        colorScheme == .dark ? .black : Color(uiColor: .systemBackground)
+    }
+
+    private var days: [TimelineDay] {
+        TimelineDay.newestFirst(store.entries, calendar: calendar, timeZone: zone)
     }
 
     private var draftValid: Bool { MessageRules.isValid(draft) }
@@ -65,30 +113,48 @@ struct ContentView: View {
                     )
                 } else {
                     List {
-                        ForEach(Array(store.entries.reversed())) { entry in
-                            Button {
-                                guard canInteract else { return }
-                                composing = false
-                                editing = entry
-                            } label: {
-                                EntryRow(entry: entry)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityHint("Edits this entry")
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) { if canInteract { deleting = entry } } label: {
-                                    Label("Delete", systemImage: "trash")
+                        ForEach(days) { section in
+                            Section {
+                                ForEach(section.entries) { entry in
+                                    Button {
+                                        guard canInteract else { return }
+                                        composing = false
+                                        editing = entry
+                                    } label: {
+                                        EntryRow(entry: entry)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityHint("Edits this entry")
+                                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                        Button(role: .destructive) { if canInteract { deleting = entry } } label: {
+                                            Label("Delete", systemImage: "trash")
+                                        }
+                                    }
+                                    .accessibilityAction(named: "Delete") { if canInteract { deleting = entry } }
+                                    .listRowBackground(timelineBackground)
                                 }
+                            } header: {
+                                Text(Timestamp.dayTitle(section.day, now: referenceDate, locale: locale,
+                                                        calendar: calendar, timeZone: zone))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel(Text(Timestamp.day(section.day, locale: locale,
+                                                                            calendar: calendar, timeZone: zone)))
+                                    .accessibilityAddTraits(.isHeader)
+                                    .textCase(nil)
                             }
-                            .accessibilityAction(named: "Delete") { if canInteract { deleting = entry } }
                         }
                     }
                     .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .background(timelineBackground)
                     .scrollDismissesKeyboard(.interactively)
                 }
             }
+            .background(timelineBackground.ignoresSafeArea())
             .navigationTitle("TimeTrace")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -131,6 +197,16 @@ struct ContentView: View {
             } message: {
                 Text(failure ?? "")
             }
+        }
+        .tint(.teal)
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            referenceDate = Date()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            referenceDate = Date()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { referenceDate = Date() }
         }
         .onChange(of: store.sessionID) { _, newSession in
             guard newSession != session else { return }

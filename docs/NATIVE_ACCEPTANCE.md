@@ -1,8 +1,9 @@
 # TimeTrace native qualification
 
-**Pending.** TimeTrace v0.1 (build 3) is unfinished. Use only fictional data in
-isolated installations. The validator currently has synthetic coverage. Phase A
-must confirm the assumptions below with real Xcode output before relying on it.
+TimeTrace v0.1 (build 3) is unfinished. Use only fictional data in isolated
+installations. Prior revisions have native simulator evidence; require exact
+commit/tree qualification of the current integrated revision before relying on
+it. Hardware acceptance remains pending.
 
 ## Phase A · Simulator baseline
 
@@ -83,21 +84,22 @@ synthetic upgrade installation. Include the following checks.
 | Correct date/time | Native picker. Edited event timestamp persists and reorders timeline |
 | Cancel edit | No changes persisted |
 | Reset timestamp | Original creation timestamp restored exactly |
-| Time zone / DST | Local display updates when changing zones. UTC export remains same instant. Check ambiguous native picker times |
+| Time zone / DST | Local day groups and Today/Yesterday headers update across midnight and zone changes. UTC export remains same instant. Check ambiguous native picker times and spoken repeated fall-back times |
 | Relaunch | All saved entries and edits persist |
 | Legacy migration | Check v1 and v2 migration into authenticated storage with exact dates, IDs, corrected order and safe interruption recovery |
 | Failure behavior | Use isolated synthetic failure fixtures. No empty overwrite and no premature publication |
 | Delete/cancel | Confirmed deletion persists. Cancellation retains entry |
-| Selected export | MD/JSON/TXT/PDF only selected entries. Oldest first using corrected UTC event timestamps. No original creation timestamps or UUIDs |
-| Share | Save locally on iPhone. Cancel share. Ensure temporary cleanup best effort |
+| Selected export | Each sheet starts empty. Select all/deselect all and readable-file warning. MD/JSON/TXT/PDF only deliberately selected current entries. Oldest first using corrected UTC event timestamps. No original creation timestamps or UUIDs |
+| Share | Save locally on iPhone. Cancel share. Check temporary cleanup and retry of failed removals without deleting a live share |
 | PDF | Multiple pages, readable/selectable text, no omitted entries. Check emoji and long messages |
 | Accessibility | Dynamic Type accessibility sizes, VoiceOver navigation/edit/delete/export, no clipped controls |
 | Appearance | Light and dark mode, portrait and landscape |
 | Offline | Launch and use in Airplane Mode. No app-caused permission prompts or network features |
 | Encryption | Verify raw store is authenticated ciphertext, not readable JSON. Test Keychain accessibility, wrong/missing key, tamper handling and protected-data lock/unlock. Use synthetic logs |
 | Screen privacy | Verify app switcher redaction on inactive/locked device with timeline, composer, edit sheet, export selection, share sheet, date picker and delete confirmation visible. Check fast lock/unlock, background/foreground, notification/Control Center interruptions and VoiceOver. Do not claim screenshot prevention |
-| Protected-data lifecycle | Launch while locked where possible; verify no key/store initialization on unavailable data, no mutation/share, clearing of drafts/sheets on lock, exact reload after unlock, stale callbacks blocked, and no temporary export remains in the app sandbox where cleanup is possible. Confirm ordinary inactive/foreground transitions retain a draft. Check rapid lock/unlock and cold restart |
+| Protected-data lifecycle | Launch while locked where possible; verify no key/store initialization on unavailable data, no mutation/share, clearing of drafts/sheets on lock, exact reload after unlock, stale callbacks blocked, and no temporary export remains in the app sandbox where cleanup is possible. Confirm ordinary inactive/foreground transitions retain a draft. Check rapid lock/unlock, missed transitions during suspension, and cold restart |
 | Export interruption | Lock with an active share; verify app-owned file cleanup or retry after unlock, no old share can be resumed, and stale completion cannot disrupt a fresh share. Files already given to destinations may remain |
+| Large synthetic logs | Exercise increasing sizes, low storage, long PDF exports and locks during save/share. Measure UI responsiveness, memory and privacy-cover timing; the payload bound is not a guaranteed capacity |
 | File protection | On real hardware, use a synthetic log and verify configured file-protection/backup attributes and lock behavior. Simulator alone is insufficient |
 | Upgrade | With matching bundle identity, upgrade a synthetic install. Confirm records retained |
 | Delete app | Verify synthetic private app data is gone. Exports saved elsewhere remain |

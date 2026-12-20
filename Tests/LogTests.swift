@@ -43,6 +43,80 @@ final class LogTests: XCTestCase {
         XCTAssertEqual(second.timeIntervalSince(first), 3600)
     }
 
+    func testTimelineUsesCorrectedDayAndStableNewestFirstOrder() throws {
+        let iso = ISO8601DateFormatter()
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let old = try XCTUnwrap(iso.date(from: "2026-12-18T23:59:00Z"))
+        let new = try XCTUnwrap(iso.date(from: "2026-12-19T00:01:00Z"))
+        let a = LogEntry(id: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000001")),
+                         createdAt: new, timestamp: old, message: "Corrected")
+        let b = LogEntry(id: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000002")),
+                         createdAt: old, timestamp: old, message: "Tie")
+        let c = LogEntry(createdAt: new, message: "Newest")
+        let days = TimelineDay.newestFirst([a, c, b], calendar: Calendar(identifier: .gregorian), timeZone: utc)
+        XCTAssertEqual(days.map(\.entries), [[c], [b, a]])
+        XCTAssertEqual(days.map(\.day), [
+            try XCTUnwrap(iso.date(from: "2026-12-19T00:00:00Z")),
+            try XCTUnwrap(iso.date(from: "2026-12-18T00:00:00Z"))
+        ])
+        XCTAssertEqual(a.createdAt, new)
+        XCTAssertEqual(a.timestamp, old)
+    }
+
+    func testTimelineRegroupsAtLocalMidnightAndZoneChange() throws {
+        let iso = ISO8601DateFormatter()
+        let chicago = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let a = LogEntry(createdAt: try XCTUnwrap(iso.date(from: "2024-03-10T05:59:00Z")), message: "Before")
+        let b = LogEntry(createdAt: try XCTUnwrap(iso.date(from: "2024-03-10T06:01:00Z")), message: "After")
+        let calendar = Calendar(identifier: .gregorian)
+        XCTAssertEqual(TimelineDay.newestFirst([a, b], calendar: calendar, timeZone: chicago).map(\.entries), [[b], [a]])
+        XCTAssertEqual(TimelineDay.newestFirst([a, b], calendar: calendar, timeZone: utc).map(\.entries), [[b, a]])
+        XCTAssertEqual(Timestamp.export(a.timestamp), "2024-03-10T05:59:00.000Z")
+        XCTAssertEqual(Timestamp.export(b.timestamp), "2024-03-10T06:01:00.000Z")
+    }
+
+    func testTimelineSpringAndFallDSTDaysUseCalendarBoundaries() throws {
+        let iso = ISO8601DateFormatter()
+        let chicago = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let locale = Locale(identifier: "en_US")
+        let calendar = Calendar(identifier: .gregorian)
+        func entry(_ time: String) throws -> LogEntry {
+            LogEntry(createdAt: try XCTUnwrap(iso.date(from: time)), message: "Synthetic")
+        }
+        let springA = try entry("2024-03-10T07:59:00Z")
+        let springB = try entry("2024-03-10T08:01:00Z")
+        let springNext = try entry("2024-03-11T05:01:00Z")
+        let spring = TimelineDay.newestFirst([springA, springB, springNext], calendar: calendar, timeZone: chicago)
+        XCTAssertEqual(spring.map(\.entries), [[springNext], [springB, springA]])
+        XCTAssertEqual(spring[0].day.timeIntervalSince(spring[1].day), 23 * 3600)
+        let fallA = try entry("2024-11-03T06:30:00Z")
+        let fallB = try entry("2024-11-03T07:30:00Z")
+        let fallNext = try entry("2024-11-04T06:01:00Z")
+        let fall = TimelineDay.newestFirst([fallB, fallNext, fallA], calendar: calendar, timeZone: chicago)
+        XCTAssertEqual(fall.map(\.entries), [[fallNext], [fallB, fallA]])
+        XCTAssertEqual(fall[0].day.timeIntervalSince(fall[1].day), 25 * 3600)
+        XCTAssertEqual(Timestamp.clock(fallA.timestamp, locale: locale, calendar: calendar, timeZone: chicago),
+                       Timestamp.clock(fallB.timestamp, locale: locale, calendar: calendar, timeZone: chicago))
+        XCTAssertNotEqual(Timestamp.spoken(fallA.timestamp, locale: locale, calendar: calendar, timeZone: chicago),
+                          Timestamp.spoken(fallB.timestamp, locale: locale, calendar: calendar, timeZone: chicago))
+    }
+
+    func testDayHeaderUpdatesAtMidnightWithoutChangingStoredDate() throws {
+        let iso = ISO8601DateFormatter()
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let calendar = Calendar(identifier: .gregorian)
+        let locale = Locale(identifier: "en_US")
+        let before = try XCTUnwrap(iso.date(from: "2026-12-19T23:59:00Z"))
+        let after = try XCTUnwrap(iso.date(from: "2026-12-20T00:01:00Z"))
+        let later = try XCTUnwrap(iso.date(from: "2026-12-21T00:01:00Z"))
+        XCTAssertEqual(Timestamp.dayTitle(before, now: before, locale: locale, calendar: calendar, timeZone: utc), "Today")
+        XCTAssertEqual(Timestamp.dayTitle(before, now: after, locale: locale, calendar: calendar, timeZone: utc), "Yesterday")
+        XCTAssertEqual(Timestamp.dayTitle(before, now: later, locale: locale, calendar: calendar, timeZone: utc),
+                       Timestamp.day(before, locale: locale, calendar: calendar, timeZone: utc))
+        XCTAssertEqual(Timestamp.export(before), "2026-12-19T23:59:00.000Z")
+    }
+
     func testMessageRules() throws {
         XCTAssertEqual(try MessageRules.validate("  12ft\n"), "12ft")
         XCTAssertEqual(try MessageRules.validate("first\nsecond"), "first second")
@@ -728,7 +802,7 @@ final class LogTests: XCTestCase {
         let center = NotificationCenter()
         var sweeps = 0
         let privacy = AppPrivacyCoordinator(store: store, center: center,
-                                            scenes: { [] }, sweepExports: { sweeps += 1 })
+                                            scenes: { [] }, sweepExports: { sweeps += 1; return true })
         defer { withExtendedLifetime(privacy) {} }
         XCTAssertEqual(sweeps, 1)
         center.post(name: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil)
@@ -745,8 +819,161 @@ final class LogTests: XCTestCase {
         XCTAssertFalse(store.protectedDataLocked)
         XCTAssertEqual(store.entries, records)
         XCTAssertEqual(sweeps, 2)
+        let recoveredSession = store.sessionID
         center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        // A duplicate notification and an entirely missed lock cycle have
+        // the same payload. Conservatively revoke and sweep again.
+        XCTAssertEqual(sweeps, 3)
+        XCTAssertNotEqual(store.sessionID, recoveredSession)
+        XCTAssertEqual(store.entries, records)
+        XCTAssertThrowsError(try store.add("Stale", session: recoveredSession))
+    }
+
+    @MainActor
+    func testConfirmedUnlockWithoutObservedLockRevokesSessionAndExports() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        var available = true
+        let store = LogStore(dataAvailable: { available }) { disk }
+        let oldSession = store.sessionID
+        try store.add("Synthetic missed lock", session: oldSession)
+        let record = try XCTUnwrap(store.entries.first)
+        let old = try store.makeExport(selected: [record.id], format: .text, session: oldSession)
+        defer { old.cleanup() }
+        let center = NotificationCenter()
+        var sweeps = 0
+        let privacy = AppPrivacyCoordinator(store: store, center: center,
+                                            scenes: { [] }, sweepExports: { sweeps += 1; return true })
+        defer { withExtendedLifetime(privacy) {} }
+        let valid = try Data(contentsOf: disk.file)
+        XCTAssertEqual(sweeps, 0)
+        XCTAssertTrue(store.canHandoffExport(old, session: oldSession))
+        // The process did not observe the false predicate or will-lock.
+        available = false
+        available = true
+        center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        XCTAssertEqual(sweeps, 1)
+        XCTAssertFalse(store.protectedDataLocked)
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertNotEqual(store.sessionID, oldSession)
+        XCTAssertEqual(store.entries, [record])
+        XCTAssertEqual(try Data(contentsOf: disk.file), valid)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.url.path))
+        XCTAssertFalse(store.canHandoffExport(old, session: oldSession))
+        XCTAssertFalse(store.canHandoffExport(old, session: store.sessionID))
+        XCTAssertThrowsError(try store.add("Stale", session: oldSession))
+        XCTAssertThrowsError(try store.makeExport(selected: [record.id], format: .text, session: oldSession))
+    }
+
+    @MainActor
+    func testFailedExportCleanupRetriesWithoutDeletingLiveShare() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        var allowCleanup = false
+        var attempts: [URL] = []
+        let store = LogStore(dataAvailable: { true }, removeExport: { file in
+            attempts.append(file.id)
+            return allowCleanup ? file.cleanup() : false
+        }) { disk }
+        let session = store.sessionID
+        try store.add("Synthetic cleanup", session: session)
+        let entry = try XCTUnwrap(store.entries.first)
+        let finished = try store.makeExport(selected: [entry.id], format: .text, session: session)
+        let live = try store.makeExport(selected: [entry.id], format: .json, session: session)
+        defer { finished.cleanup(); live.cleanup() }
+        store.finishExport(finished)
+        XCTAssertEqual(attempts, [finished.id])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: finished.url.path))
+        XCTAssertFalse(store.canHandoffExport(finished, session: session))
+        XCTAssertTrue(store.canHandoffExport(live, session: session))
+        // Normal activation retries old cleanup but never deletes live files.
+        allowCleanup = true
+        store.reconcileProtectedData()
+        XCTAssertEqual(attempts, [finished.id, finished.id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: finished.url.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: live.url.path))
+        XCTAssertTrue(store.canHandoffExport(live, session: session))
+        store.finishExport(live)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: live.url.path))
+    }
+
+    @MainActor
+    func testFailedAbandonedSweepWaitsForLiveSharesAndRetries() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }) { disk }
+        var sweeps = 0
+        var canSweep = false
+        let privacy = AppPrivacyCoordinator(store: store, center: NotificationCenter(),
+                                            scenes: { [] }, sweepExports: {
+            sweeps += 1
+            return canSweep
+        })
+        XCTAssertEqual(sweeps, 1)
+        try store.add("Synthetic live share", session: store.sessionID)
+        let entry = try XCTUnwrap(store.entries.first)
+        let live = try store.makeExport(selected: [entry.id], format: .text, session: store.sessionID)
+        defer { live.cleanup() }
+        canSweep = true
+        privacy.reconcile()
+        XCTAssertEqual(sweeps, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: live.url.path))
+        store.finishExport(live)
+        privacy.reconcile()
         XCTAssertEqual(sweeps, 2)
+        privacy.reconcile()
+        XCTAssertEqual(sweeps, 2)
+    }
+
+    @MainActor
+    func testHealthyRetryCannotRefreshUnderExistingSheet() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        var opens = 0
+        let store = LogStore(dataAvailable: { true }) { opens += 1; return disk }
+        let session = store.sessionID
+        try store.add("Synthetic original", session: session)
+        let initial = store.entries
+        let external = initial + [LogEntry(message: "External synthetic edit")]
+        try disk.save(external, replacing: initial)
+        store.reload()
+        XCTAssertEqual(opens, 1)
+        XCTAssertEqual(store.sessionID, session)
+        XCTAssertEqual(store.entries, initial)
+        XCTAssertThrowsError(try store.add("No overwrite", session: session))
+        XCTAssertTrue(store.loadFailed)
+        XCTAssertNotEqual(store.sessionID, session)
+        store.reload()
+        XCTAssertEqual(opens, 2)
+        XCTAssertEqual(store.entries, LogEntry.chronological(external))
+    }
+
+    func testMigrationPostReplacementFailureReportsUncertainty() throws {
+        let secrets = MemoryLogSecrets()
+        var disk = temporaryDisk(secrets: secrets)
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        try FileManager.default.createDirectory(at: disk.directory, withIntermediateDirectories: true)
+        let synthetic = LogEntry(message: "Synthetic migration verification")
+        let legacy = try LegacyLogCodec.encode([synthetic])
+        try legacy.write(to: disk.file)
+        let write = disk.replaceFile
+        disk.replaceFile = { bytes, url in
+            var damaged = bytes
+            damaged[damaged.count - 1] ^= 1
+            try write(damaged, url)
+        }
+        XCTAssertThrowsError(try disk.load()) { error in
+            guard case .some(.commitUncertain) = error as? LogError else {
+                return XCTFail("Expected uncertain migration outcome")
+            }
+        }
+        let damaged = try Data(contentsOf: disk.file)
+        XCTAssertNotEqual(damaged, legacy)
+        XCTAssertTrue(damaged.starts(with: SecureLogCodec.header))
+        XCTAssertEqual(secrets.items[.marker], LogInitialization.legacy(
+            SecureLogCodec.digest(legacy), SecureLogCodec.digest(legacy)).bytes)
+        XCTAssertThrowsError(try disk.load())
+        XCTAssertEqual(try Data(contentsOf: disk.file), damaged)
     }
 
     @MainActor
