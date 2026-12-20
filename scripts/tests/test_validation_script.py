@@ -11,7 +11,7 @@ from fixtures import BASELINE, ROOT, baseline_tree, case, tree, summary
 
 
 # Keep the original 21 identities immutable in the baseline fixture. The
-# shell's synthetic success must now also include the twelve storage tests.
+# shell's synthetic success must include the twelve storage and nine privacy tests.
 STORAGE_METHODS = (
     "testEncryptedRoundTripNonceUnicodeAndEmptyDeletion",
     "testAuthenticatedHeaderNonceCiphertextTagAndTruncationReject",
@@ -26,7 +26,18 @@ STORAGE_METHODS = (
     "testInvalidEntriesAndUnsupportedMarkerDoNotModifyStore",
     "testRealKeychainDeviceOnlyItemsAndReopen",
 )
-CURRENT = BASELINE + ["TimeTraceTests/LogTests/" + method for method in STORAGE_METHODS]
+PRIVACY_METHODS = (
+    "testLockedLaunchDoesNotOpenDiskOrCreateSecrets",
+    "testEarlyLockClearsEntriesAndRejectsEveryMutationAndShare",
+    "testActualAvailabilityRecheckedBeforeAccessAndAfterFailedUnlock",
+    "testLockDuringCommittedWriteDoesNotPublishAndUnlockReloadsExactBytes",
+    "testUnlockCorruptCiphertextFailsClosedWithoutReset",
+    "testLockCleansRegisteredExportsAndStaleCompletionCannotAffectNewShare",
+    "testProtectedDataNotificationsSynchronousAndSweepOnUnlockOnly",
+    "testWindowCoverOpaqueModalIdempotentAndIndependent",
+    "testPerScenePrivacyDecisionNeverUncoversInactiveOrLockedScene",
+)
+CURRENT = BASELINE + ["TimeTraceTests/LogTests/" + method for method in STORAGE_METHODS + PRIVACY_METHODS]
 
 
 def current_tree():
@@ -128,6 +139,14 @@ fi
     def test_baseline_only_does_not_qualify_new_storage_tests(self):
         self.tree.write_text(json.dumps(baseline_tree()))
         self.summary.write_text(json.dumps(summary()))
+        self.assert_blocked()
+
+    def test_storage_only_does_not_qualify_privacy_tests(self):
+        storage = BASELINE + ["TimeTraceTests/LogTests/" + method for method in STORAGE_METHODS]
+        self.tree.write_text(json.dumps(tree(*(case(method, suite=suite)
+            for _, suite, method in (line.split("/") for line in storage)))))
+        self.summary.write_text(json.dumps(dict(summary(), totalTestCount=len(storage),
+                                                passedTests=len(storage))))
         self.assert_blocked()
 
     def test_missing_xcresult_tree_blocks_success(self):
