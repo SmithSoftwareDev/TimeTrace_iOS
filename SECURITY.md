@@ -1,9 +1,11 @@
 # TimeTrace v0.1 security policy
 
 **Unfinished and unsuitable for sensitive information.** Use fictional entries
-only. The current app stores readable JSON, requests complete iOS file
-protection and backup exclusion, and writes atomically. App-managed encryption,
-inactive-screen shielding and protected-data coordination are pending.
+only. This development candidate implements authenticated storage, device-only
+Keychain items and in-place v1/v2 migration. It requests complete iOS file
+protection and backup exclusion, with atomic writes. Native qualification,
+independent security review, integrated screen-shielding/protected-data
+qualification and hardware evidence remain required before sensitive use.
 
 ## Reporting vulnerabilities
 
@@ -19,7 +21,11 @@ The planned protection covers disclosure of copied app files and detection of
 tampering with stored notes, identities and timestamps. It cannot prevent
 authorized access on an unlocked device, a compromised OS or keyboard, memory
 inspection, privileged rollback of both files and Keychain state, forensic
-recovery or retention by a share recipient.
+recovery or retention by a share recipient. A committed fingerprint rejects
+replays of older authenticated files after a completed commit. An interrupted
+write can reconcile either exact recorded candidate, so replay of the prior
+candidate before reconciliation remains possible. Previously unbound
+development stores cannot establish historical freshness retroactively.
 
 Maintain offline operation without networking, tracking, advertising, accounts,
 analytics, cloud sync, shared containers, third-party runtime libraries or
@@ -45,7 +51,10 @@ permission prompts. Never log security material or personal content.
   device without a passcode as unlocked.
 - Seal every successful write, including the empty log after final deletion.
   Encode in memory. Use complete file protection, directory backup exclusion
-  and atomic replacement. Publish changes only after the write commits.
+  and atomic replacement. Bind the exact ciphertext digest in the device-only
+  Keychain; journal the previous and intended digests before replacement. Only
+  publish after confirming exact persisted bytes and finalized binding. If
+  the outcome is uncertain, block further writes until authenticated reload.
 
 ### Migration and failure handling
 
@@ -61,7 +70,7 @@ reopening. Once initialized, reject legacy fallback and downgrade.
 
 Distinguish first use from a missing file, stale Keychain item after reinstall,
 unavailable or invalid key, locked device, format error and failed authentication.
-Block mutation and offer safe retry on uncertainty. Never silently reset, erase
+Block mutation and sharing, revoke stale sessions and offer safe retry on uncertainty. Never silently reset, erase
 or substitute a key for existing ciphertext. Any future destructive reset
 requires an explicit irreversible warning and confirmation outside quick entry.
 
@@ -87,8 +96,9 @@ failure and relaunch. External destinations can retain copies.
 - Reject wrong, missing, inaccessible and wrong-length keys, unsupported
   versions, truncation and changes to header, nonce, ciphertext or tag.
   Confirm unchanged bytes on errors and no automatic key replacement.
-- Exercise v1 and v2 upgrades, interruption at each migration boundary, failed
-  replacement, stale or missing state, concurrency and low storage.
+- Exercise v1 and v2 upgrades, interruption at each migration and journal boundary,
+  failed replacement, stale or missing state, replay of a previously valid file,
+  failed finalization, concurrency and low storage.
 - Check protected-data transitions, Keychain behavior, restart, upgrade,
   backup flags, file protection, screen privacy and export cleanup on hardware.
 - Require independent security review of the implementation, actual native

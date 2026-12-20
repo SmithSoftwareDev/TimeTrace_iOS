@@ -17,8 +17,8 @@ the runtime free of third-party dependencies.
 - Validate before writing, replace atomically, request file protection, exclude
   the store from backup and publish changes only after successful persistence.
   Never replace unreadable data with an empty log.
-- Follow [SECURITY.md](SECURITY.md) before handling sensitive data. The current
-  implementation writes readable JSON.
+- Follow [SECURITY.md](SECURITY.md) before handling sensitive data. Never
+  treat an unqualified encryption candidate as approved for sensitive use.
 
 ## Contributions
 

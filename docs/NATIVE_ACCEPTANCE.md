@@ -95,7 +95,9 @@ synthetic upgrade installation. Include the following checks.
 | Appearance | Light and dark mode, portrait and landscape |
 | Offline | Launch and use in Airplane Mode. No app-caused permission prompts or network features |
 | Encryption | Verify raw store is authenticated ciphertext, not readable JSON. Test Keychain accessibility, wrong/missing key, tamper handling and protected-data lock/unlock. Use synthetic logs |
-| Screen privacy | Verify app switcher redaction on inactive/locked device. Do not claim screenshot prevention |
+| Screen privacy | Verify app switcher redaction on inactive/locked device with timeline, composer, edit sheet, export selection, share sheet, date picker and delete confirmation visible. Check fast lock/unlock, background/foreground, notification/Control Center interruptions and VoiceOver. Do not claim screenshot prevention |
+| Protected-data lifecycle | Launch while locked where possible; verify no key/store initialization on unavailable data, no mutation/share, clearing of drafts/sheets on lock, exact reload after unlock, stale callbacks blocked, and no temporary export remains in the app sandbox where cleanup is possible. Confirm ordinary inactive/foreground transitions retain a draft. Check rapid lock/unlock and cold restart |
+| Export interruption | Lock with an active share; verify app-owned file cleanup or retry after unlock, no old share can be resumed, and stale completion cannot disrupt a fresh share. Files already given to destinations may remain |
 | File protection | On real hardware, use a synthetic log and verify configured file-protection/backup attributes and lock behavior. Simulator alone is insufficient |
 | Upgrade | With matching bundle identity, upgrade a synthetic install. Confirm records retained |
 | Delete app | Verify synthetic private app data is gone. Exports saved elsewhere remain |
