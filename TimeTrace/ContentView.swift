@@ -26,12 +26,18 @@ struct EntryRow: View {
 @MainActor
 struct ContentView: View {
     @ObservedObject var store: LogStore
+    let session: UUID
+    @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
     @State private var editing: LogEntry?
     @State private var deleting: LogEntry?
     @State private var showingExport = false
     @State private var failure: String?
     @FocusState private var composing: Bool
+
+    private var canInteract: Bool {
+        scenePhase == .active && !store.protectedDataLocked && store.sessionID == session
+    }
 
     private var draftValid: Bool { MessageRules.isValid(draft) }
     private var tooLong: Bool {
@@ -48,7 +54,7 @@ struct ContentView: View {
                             "Unable to open log", systemImage: "exclamationmark.circle",
                             description: Text(store.loadError ?? "Retry while your device is unlocked. No automatic reset was performed.")
                         )
-                        Button("Retry") { store.reload() }
+                        Button("Retry") { if canInteract { store.reload() } }
                             .buttonStyle(.borderedProminent)
                     }
                     .padding()
@@ -61,6 +67,7 @@ struct ContentView: View {
                     List {
                         ForEach(Array(store.entries.reversed())) { entry in
                             Button {
+                                guard canInteract else { return }
                                 composing = false
                                 editing = entry
                             } label: {
@@ -70,11 +77,11 @@ struct ContentView: View {
                             .buttonStyle(.plain)
                             .accessibilityHint("Edits this entry")
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) { deleting = entry } label: {
+                                Button(role: .destructive) { if canInteract { deleting = entry } } label: {
                                     Label("Delete", systemImage: "trash")
                                 }
                             }
-                            .accessibilityAction(named: "Delete") { deleting = entry }
+                            .accessibilityAction(named: "Delete") { if canInteract { deleting = entry } }
                         }
                     }
                     .listStyle(.plain)
@@ -85,22 +92,23 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
+                        guard canInteract else { return }
                         composing = false
                         showingExport = true
                     } label: {
                         Label("Export", systemImage: "square.and.arrow.up")
                     }
-                    .disabled(store.loadFailed || store.entries.isEmpty)
+                    .disabled(!canInteract || store.loadFailed || store.entries.isEmpty)
                 }
             }
             .safeAreaInset(edge: .bottom) {
                 if !store.loadFailed { composer }
             }
             .sheet(item: $editing) { entry in
-                EditView(entry: entry, store: store)
+                EditView(entry: entry, store: store, session: session)
             }
             .sheet(isPresented: $showingExport) {
-                ExportView(entries: store.entries)
+                ExportView(store: store, session: session)
             }
             .confirmationDialog(
                 "Delete this entry?",
@@ -108,7 +116,8 @@ struct ContentView: View {
                 titleVisibility: .visible, presenting: deleting
             ) { entry in
                 Button("Delete entry", role: .destructive) {
-                    do { try store.delete(entry.id) }
+                    guard canInteract else { return }
+                    do { try store.delete(entry.id, session: session) }
                     catch { failure = (error as? LogError)?.localizedDescription ?? "The entry was not deleted. Please try again." }
                     deleting = nil
                 }
@@ -122,6 +131,15 @@ struct ContentView: View {
             } message: {
                 Text(failure ?? "")
             }
+        }
+        .onChange(of: store.sessionID) { _, newSession in
+            guard newSession != session else { return }
+            draft = ""
+            editing = nil
+            deleting = nil
+            showingExport = false
+            failure = nil
+            composing = false
         }
     }
 
@@ -142,7 +160,7 @@ struct ContentView: View {
                         .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!draftValid)
+                .disabled(!canInteract || !draftValid)
                 .accessibilityLabel("Save entry")
             }
             if tooLong {
@@ -156,9 +174,9 @@ struct ContentView: View {
     }
 
     private func add() {
-        guard draftValid else { return }
+        guard canInteract, draftValid else { return }
         do {
-            try store.add(draft)
+            try store.add(draft, session: session)
             draft = ""
             composing = false
         } catch {
@@ -171,6 +189,8 @@ struct ContentView: View {
 private struct EditView: View {
     let entry: LogEntry
     @ObservedObject var store: LogStore
+    let session: UUID
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var locale
     @Environment(\.timeZone) private var zone
@@ -178,11 +198,16 @@ private struct EditView: View {
     @State private var timestamp: Date
     @State private var error: String?
 
-    init(entry: LogEntry, store: LogStore) {
+    init(entry: LogEntry, store: LogStore, session: UUID) {
         self.entry = entry
         self.store = store
+        self.session = session
         _message = State(initialValue: entry.message)
         _timestamp = State(initialValue: entry.timestamp)
+    }
+
+    private var canInteract: Bool {
+        scenePhase == .active && !store.protectedDataLocked && store.sessionID == session
     }
 
     var body: some View {
@@ -233,16 +258,24 @@ private struct EditView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
+                        guard canInteract else { return }
                         do {
-                            try store.edit(entry.id, message: message, timestamp: timestamp)
+                            try store.edit(entry.id, message: message, timestamp: timestamp, session: session)
                             dismiss()
                         } catch {
                             self.error = (error as? LogError)?.localizedDescription ?? "The change was not saved. Try again."
                         }
                     }
-                    .disabled(!MessageRules.isValid(message))
+                    .disabled(!canInteract || !MessageRules.isValid(message))
                 }
             }
+        }
+        .onChange(of: store.sessionID) { _, newSession in
+            guard newSession != session else { return }
+            message = ""
+            timestamp = .distantPast
+            error = nil
+            dismiss()
         }
     }
 }
