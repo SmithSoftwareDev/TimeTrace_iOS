@@ -30,19 +30,27 @@ struct LogDisk {
     }
 
     private func prepare() throws {
-        try FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true,
-            attributes: [.protectionKey: FileProtectionType.complete]
-        )
-        if excludeFromBackup {
-            var folder = directory
-            var values = URLResourceValues()
-            values.isExcludedFromBackup = true
-            try folder.setResourceValues(values)
-        }
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true,
+                attributes: [.protectionKey: FileProtectionType.complete]
+            )
+            if excludeFromBackup {
+                var folder = directory
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try folder.setResourceValues(values)
+            }
+        } catch { throw LogError.storageUnavailable }
     }
 
     private func readFile() throws -> Data? {
+        do { return try readBoundedFile() }
+        catch let error as LogError { throw error }
+        catch { throw LogError.storageUnavailable }
+    }
+
+    private func readBoundedFile() throws -> Data? {
         let values: URLResourceValues
         do { values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile ||
@@ -96,7 +104,7 @@ struct LogDisk {
                 throw LogError.inconsistentStore
             }
             return try LegacyLogCodec.encode(LegacyLogCodec.decode(data))
-        case .ready: throw LogError.inconsistentStore
+        case .ready, .committed, .writing: throw LogError.inconsistentStore
         }
     }
 
@@ -126,9 +134,22 @@ struct LogDisk {
         }
 
         guard let marker else { throw LogError.inconsistentStore }
-        if marker == .ready {
+        switch marker {
+        case .ready, .committed, .writing:
             guard let data else { throw LogError.missingStore }
-            return try reopen(data, key: requireKey(existingKey))
+            let digest = SecureLogCodec.digest(data)
+            switch marker {
+            case .committed(let expected):
+                guard digest == expected else { throw LogError.inconsistentStore }
+            case .writing(let before, let after):
+                guard digest == before || digest == after else { throw LogError.inconsistentStore }
+            default: break // Authenticate the old one-byte development marker once.
+            }
+            let entries = try reopen(data, key: requireKey(existingKey))
+            let committed = LogInitialization.committed(digest)
+            if marker != committed { try secrets.replaceMarker(committed, replacing: marker) }
+            return entries
+        case .fresh, .legacy: break
         }
 
         guard let expected = marker.expectedPayload else { throw LogError.inconsistentStore }
@@ -136,7 +157,7 @@ struct LogDisk {
             // Replacement completed before marker finalization. Never create a
             // replacement key or retry from legacy on failed authentication.
             let entries = try reopen(data, key: requireKey(existingKey), expected: expected)
-            try secrets.finalizeMarker()
+            try secrets.replaceMarker(.committed(SecureLogCodec.digest(data)), replacing: marker)
             return entries
         }
 
@@ -156,27 +177,70 @@ struct LogDisk {
         guard let committed = try readFile() else { throw LogError.missingStore }
         let actual = try reopen(committed, key: key, expected: expected)
         guard actual == expectedEntries else { throw LogError.inconsistentStore }
-        try secrets.finalizeMarker()
+        try secrets.replaceMarker(.committed(SecureLogCodec.digest(committed)), replacing: marker)
         return actual
+    }
+
+    /// Check the exact current file and Keychain marker and require the record
+    /// set to match the caller's authenticated snapshot. No marker repair here.
+    private func currentFile(matching previous: [LogEntry]) throws -> (Data, Data, LogInitialization) {
+        guard let marker = try readMarker(), case .committed(let expected) = marker else {
+            throw LogError.inconsistentStore
+        }
+        let key = try requireKey(readKey())
+        let current: Data
+        do {
+            guard let bytes = try readFile() else { throw LogError.missingStore }
+            current = bytes
+        } catch LogError.storageLimit { throw LogError.invalidStore }
+        guard SecureLogCodec.digest(current) == expected else { throw LogError.inconsistentStore }
+        guard try reopen(current, key: key) == previous else { throw LogError.staleStore }
+        return (current, key, marker)
+    }
+
+    func verifyCurrent(_ previous: [LogEntry]) throws {
+        Self.transaction.lock()
+        defer { Self.transaction.unlock() }
+        try prepare()
+        _ = try currentFile(matching: previous)
     }
 
     func save(_ entries: [LogEntry], replacing previous: [LogEntry]) throws {
         Self.transaction.lock()
         defer { Self.transaction.unlock() }
         try prepare()
-        guard try readMarker() == .ready else { throw LogError.inconsistentStore }
-        let key = try requireKey(readKey())
-        guard let current = try readFile() else { throw LogError.missingStore }
-        guard try reopen(current, key: key) == previous else { throw LogError.staleStore }
+        let (current, key, marker) = try currentFile(matching: previous)
         let payload = try LegacyLogCodec.encode(entries)
         let sealed = try SecureLogCodec.seal(payload, key: key)
         guard try reopen(sealed, key: key) == LegacyLogCodec.validate(entries) else {
             throw LogError.inconsistentStore
         }
-        guard try readFile() == current else { throw LogError.staleStore }
-        // Atomic replacement is the commit point. Do not introduce a fallible
-        // post-commit check that could report an ordinary save as uncommitted.
-        try replaceFile(sealed, file)
+        do {
+            guard try readFile() == current else { throw LogError.staleStore }
+        } catch LogError.storageLimit { throw LogError.invalidStore }
+        let before = SecureLogCodec.digest(current)
+        let after = SecureLogCodec.digest(sealed)
+        guard before != after else { throw LogError.inconsistentStore }
+        let pending = LogInitialization.writing(before, after)
+        // First record both exact authenticated candidates. A crash now can
+        // reconcile only the previous or the new bytes, never another replay.
+        do { try secrets.replaceMarker(pending, replacing: marker) }
+        catch { throw LogError.commitUncertain }
+        var replaced = true
+        do { try replaceFile(sealed, file) }
+        catch { replaced = false }
+        // Never report an ordinary failure unless the previous exact bytes and
+        // committed marker are both established. Conversely, a throwing writer
+        // that did replace the exact candidate is a successful write if sealed.
+        let committedNew: Bool
+        do {
+            guard let persisted = try readFile() else { throw LogError.missingStore }
+            if persisted == sealed { committedNew = true }
+            else if !replaced && persisted == current { committedNew = false }
+            else { throw LogError.inconsistentStore }
+            try secrets.replaceMarker(.committed(committedNew ? after : before), replacing: pending)
+        } catch { throw LogError.commitUncertain }
+        if !committedNew { throw LogError.writeFailed }
     }
 }
 
@@ -215,9 +279,7 @@ final class LogStore: ObservableObject {
         entries = []
         loadFailed = true
         loadError = LogError.protectedDataLocked.localizedDescription
-        let files = Array(exports.values)
-        exports.removeAll()
-        for file in files { file.cleanup() }
+        cleanupExports()
     }
 
     /// Called only for the did-unlock notification or a new active scene.
@@ -247,6 +309,24 @@ final class LogStore: ObservableObject {
         try requireProtectedData()
         if session != sessionID { throw LogError.staleSession }
         guard !loadFailed, disk != nil else { throw LogError.unavailable }
+    }
+
+    private func cleanupExports() {
+        let files = Array(exports.values)
+        exports.removeAll()
+        for file in files { file.cleanup() }
+    }
+
+    /// Keep the last successfully published snapshot for the failed-write
+    /// contract, but revoke the view session and expose only the retry screen.
+    /// Ordinary, demonstrably uncommitted writes do not invalidate drafts.
+    private func invalidateForIntegrityFailure(_ issue: LogError) {
+        if protectedDataLocked { return }
+        disk = nil
+        loadFailed = true
+        loadError = issue.localizedDescription
+        sessionID = UUID()
+        cleanupExports()
     }
 
     func reload() {
@@ -286,10 +366,9 @@ final class LogStore: ObservableObject {
             if let issue = error as? LogError, !protectedDataLocked {
                 switch issue {
                 case .invalidStore, .missingKey, .invalidKey, .keyUnavailable,
-                     .authenticationFailed, .inconsistentStore, .missingStore, .staleStore:
-                    self.disk = nil
-                    loadFailed = true
-                    loadError = issue.localizedDescription
+                     .authenticationFailed, .inconsistentStore, .missingStore, .staleStore,
+                     .storageUnavailable, .commitUncertain:
+                    invalidateForIntegrityFailure(issue)
                 default: break
                 }
             }
@@ -332,11 +411,21 @@ final class LogStore: ObservableObject {
     /// stale copy. Each view must pass its captured session ID.
     func makeExport(selected: Set<UUID>, format: ExportFormat, session: UUID) throws -> ShareFile {
         try requireAccess(session: session)
+        guard let disk else { throw LogError.unavailable }
         let chosen = entries.filter { selected.contains($0.id) }
         guard !chosen.isEmpty else { throw LogError.emptyExport }
         guard chosen.count == selected.count else { throw LogError.missingEntry }
         var produced: ShareFile?
         do {
+            // A file changed since the view opened must not be shared from an
+            // old cached snapshot. The current file and marker must agree.
+            do { try disk.verifyCurrent(entries) }
+            catch {
+                if !dataAvailable() { protectedDataWillBecomeUnavailable() }
+                else { invalidateForIntegrityFailure((error as? LogError) ?? .storageUnavailable) }
+                throw error
+            }
+            try requireAccess(session: session)
             let file = try ExportFiles.make(entries: chosen, format: format)
             produced = file
             try requireAccess(session: session)

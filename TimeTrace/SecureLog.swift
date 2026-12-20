@@ -96,10 +96,11 @@ enum SecureLogCodec {
     }
 }
 
-/// Fixed-length marker frames. Only pending markers contain source/payload
-/// digests, in the device-only Keychain, never in the log or an export.
+/// Fixed-length marker frames in the device-only Keychain. The committed
+/// fingerprint binds the exact authenticated file, not just its records.
+/// `.ready` is the old development marker and is accepted only on load.
 enum LogInitialization: Equatable {
-    case fresh(Data), legacy(Data, Data), ready
+    case fresh(Data), legacy(Data, Data), ready, committed(Data), writing(Data, Data)
 
     init(bytes: Data) throws {
         if bytes == Data([1]) { self = .ready }
@@ -107,6 +108,13 @@ enum LogInitialization: Equatable {
             self = .fresh(Data(bytes.dropFirst()))
         } else if bytes.count == 65, bytes.first == 3 {
             self = .legacy(Data(bytes.dropFirst().prefix(32)), Data(bytes.suffix(32)))
+        } else if bytes.count == 33, bytes.first == 4 {
+            self = .committed(Data(bytes.dropFirst()))
+        } else if bytes.count == 65, bytes.first == 5 {
+            let before = Data(bytes.dropFirst().prefix(32))
+            let after = Data(bytes.suffix(32))
+            guard before != after else { throw LogError.inconsistentStore }
+            self = .writing(before, after)
         } else { throw LogError.inconsistentStore }
     }
 
@@ -115,12 +123,14 @@ enum LogInitialization: Equatable {
         case .ready: return Data([1])
         case .fresh(let payload): return Data([2]) + payload
         case .legacy(let source, let payload): return Data([3]) + source + payload
+        case .committed(let file): return Data([4]) + file
+        case .writing(let before, let after): return Data([5]) + before + after
         }
     }
 
     var expectedPayload: Data? {
         switch self {
-        case .ready: return nil
+        case .ready, .committed, .writing: return nil
         case .fresh(let payload), .legacy(_, let payload): return payload
         }
     }
@@ -134,7 +144,7 @@ enum LogSecret: String {
 protocol LogSecrets {
     func read(_ item: LogSecret) throws -> Data?
     func insert(_ data: Data, for item: LogSecret) throws
-    func finalizeMarker() throws
+    func replaceMarker(_ next: LogInitialization, replacing previous: LogInitialization) throws
 }
 
 /// One app-specific service; exact account per item, no shared access group,
@@ -177,8 +187,11 @@ struct KeychainLogSecrets: LogSecrets {
         }
     }
 
-    func finalizeMarker() throws {
-        let attributes = [kSecValueData as String: LogInitialization.ready.bytes]
+    func replaceMarker(_ next: LogInitialization, replacing previous: LogInitialization) throws {
+        // LogDisk serializes all calls in the only writer process. Recheck
+        // the exact prior marker before updating the existing Keychain item.
+        guard try read(.marker) == previous.bytes else { throw LogError.inconsistentStore }
+        let attributes = [kSecValueData as String: next.bytes]
         guard SecItemUpdate(query(.marker) as CFDictionary, attributes as CFDictionary) == errSecSuccess else {
             throw LogError.keyUnavailable
         }

@@ -29,6 +29,7 @@ enum LogError: LocalizedError {
     case emptyExport, pdfLayout, invalidTimestamp
     case invalidKey, missingKey, keyUnavailable, authenticationFailed
     case inconsistentStore, missingStore, storageLimit, staleStore
+    case storageUnavailable, writeFailed, commitUncertain
     case protectedDataLocked, staleSession
 
     var errorDescription: String? {
@@ -44,6 +45,9 @@ enum LogError: LocalizedError {
         case .inconsistentStore, .missingStore: return "The saved log and secure storage state do not agree. No automatic reset was performed."
         case .storageLimit: return "The log exceeds the supported storage size. No automatic deletion was performed."
         case .staleStore: return "The saved log changed. Retry loading it before making changes."
+        case .storageUnavailable: return "The saved log could not be verified. Retry while your device is unlocked."
+        case .writeFailed: return "The change was not saved. Your previous log is intact; try again."
+        case .commitUncertain: return "The save could not be confirmed. Reload and check the saved log before trying again."
         case .protectedDataLocked: return "Device data is locked. Unlock and reopen the log to check its saved state."
         case .staleSession: return "This session ended. Reopen the log before making changes."
         case .invalidTimestamp: return "Choose a valid date and time."

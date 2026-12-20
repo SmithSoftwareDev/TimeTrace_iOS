@@ -12,6 +12,12 @@ final class LogTests: XCTestCase {
             excludeFromBackup: false, secrets: secrets)
     }
 
+    private func assertCommitted(_ disk: LogDisk, file: StaticString = #filePath, line: UInt = #line) throws {
+        let bytes = try Data(contentsOf: disk.file)
+        XCTAssertEqual(try disk.secrets.read(.marker), LogInitialization.committed(SecureLogCodec.digest(bytes)).bytes,
+                       file: file, line: line)
+    }
+
     func testTimestampFormattingAndDST() throws {
         let iso = ISO8601DateFormatter()
         let before = try XCTUnwrap(iso.date(from: "2024-03-10T07:59:00Z"))
@@ -269,7 +275,7 @@ final class LogTests: XCTestCase {
         XCTAssertEqual(try disk.load(), [])
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: disk.directory.path),
                        ["entries.json"])
-        XCTAssertEqual(try secrets.read(.marker), LogInitialization.ready.bytes)
+        try assertCommitted(disk)
     }
 
     func testAuthenticatedHeaderNonceCiphertextTagAndTruncationReject() throws {
@@ -291,6 +297,9 @@ final class LogTests: XCTestCase {
         invalid.append(Data(bytes.prefix(header)))
         let key = try XCTUnwrap(disk.secrets.read(.key))
         for candidate in invalid {
+            // Even with no committed-fingerprint gate, GCM/header validation
+            // must independently reject every corrupted/truncated envelope.
+            XCTAssertThrowsError(try SecureLogCodec.open(candidate, key: key))
             try candidate.write(to: disk.file)
             XCTAssertThrowsError(try disk.load())
             XCTAssertThrowsError(try disk.save([], replacing: [entry]))
@@ -392,11 +401,12 @@ final class LogTests: XCTestCase {
         XCTAssertThrowsError(try disk.load())
         let key = try XCTUnwrap(secrets.items[.key])
         XCTAssertEqual(try Data(contentsOf: disk.file), legacy)
-        XCTAssertNotEqual(secrets.items[.marker], LogInitialization.ready.bytes)
+        XCTAssertEqual(secrets.items[.marker], LogInitialization.legacy(SecureLogCodec.digest(legacy),
+                     SecureLogCodec.digest(try LegacyLogCodec.encode([entry]))).bytes)
         disk.replaceFile = actualWrite
         XCTAssertEqual(try disk.load(), [entry])
         XCTAssertEqual(secrets.items[.key], key)
-        XCTAssertEqual(secrets.items[.marker], LogInitialization.ready.bytes)
+        try assertCommitted(disk)
     }
 
     func testMigrationInterruptionAfterReplacementReopensWithoutRewrite() throws {
@@ -405,19 +415,21 @@ final class LogTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: disk.directory) }
         try FileManager.default.createDirectory(at: disk.directory, withIntermediateDirectories: true)
         let entry = LogEntry(message: "Synthetic")
-        try LegacyLogCodec.encode([entry]).write(to: disk.file)
+        let legacy = try LegacyLogCodec.encode([entry])
+        try legacy.write(to: disk.file)
         secrets.failFinalize = true
         XCTAssertThrowsError(try disk.load())
         let bytes = try Data(contentsOf: disk.file)
         let key = secrets.items[.key]
         XCTAssertTrue(bytes.starts(with: SecureLogCodec.header))
-        XCTAssertNotEqual(secrets.items[.marker], LogInitialization.ready.bytes)
+        XCTAssertEqual(secrets.items[.marker], LogInitialization.legacy(SecureLogCodec.digest(legacy),
+                     SecureLogCodec.digest(legacy)).bytes)
         XCTAssertThrowsError(try disk.save([], replacing: [entry]))
         secrets.failFinalize = false
         XCTAssertEqual(try disk.load(), [entry])
         XCTAssertEqual(try Data(contentsOf: disk.file), bytes)
         XCTAssertEqual(secrets.items[.key], key)
-        XCTAssertEqual(secrets.items[.marker], LogInitialization.ready.bytes)
+        try assertCommitted(disk)
     }
 
     func testPendingMigrationRejectsChangedLegacyMissingSourceAndUnrelatedCiphertext() throws {
@@ -520,7 +532,7 @@ final class LogTests: XCTestCase {
         XCTAssertEqual(try disk.load(), [])
         let key = try XCTUnwrap(secrets.read(.key))
         XCTAssertEqual(key.count, 32)
-        XCTAssertEqual(try secrets.read(.marker), LogInitialization.ready.bytes)
+        try assertCommitted(disk)
         XCTAssertThrowsError(try secrets.insert(Data(repeating: 0, count: 32), for: .key))
         XCTAssertEqual(try secrets.read(.key), key)
         let entry = LogEntry(message: "Synthetic device-only key")
@@ -553,7 +565,7 @@ final class LogTests: XCTestCase {
         XCTAssertFalse(store.protectedDataLocked)
         XCTAssertFalse(store.loadFailed)
         XCTAssertEqual(opens, 1)
-        XCTAssertEqual(secrets.items[.marker], LogInitialization.ready.bytes)
+        try assertCommitted(disk)
     }
 
     @MainActor
@@ -775,6 +787,218 @@ final class LogTests: XCTestCase {
         XCTAssertTrue(SceneWindowShield.shouldCover(locked: false, state: .unattached, deactivating: false, presentationReady: true))
     }
 
+    func testCommittedMarkerRejectsAuthenticatedFileReplay() throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        _ = try disk.load()
+        let a = LogEntry(message: "Synthetic record to delete")
+        try disk.save([a], replacing: [])
+        let older = try Data(contentsOf: disk.file)
+        try disk.save([], replacing: [a])
+        let latest = try Data(contentsOf: disk.file)
+        let marker = try disk.secrets.read(.marker)
+        let key = try XCTUnwrap(disk.secrets.read(.key))
+        XCTAssertEqual(try LegacyLogCodec.decode(SecureLogCodec.open(older, key: key), allowV1: false), [a])
+        try older.write(to: disk.file) // A valid ciphertext, not a bad GCM tag.
+        XCTAssertThrowsError(try disk.load())
+        XCTAssertThrowsError(try disk.save([a], replacing: []))
+        XCTAssertEqual(try Data(contentsOf: disk.file), older)
+        XCTAssertEqual(try disk.secrets.read(.marker), marker)
+        XCTAssertEqual(try disk.secrets.read(.key), key)
+        try latest.write(to: disk.file)
+        XCTAssertEqual(try disk.load(), [])
+        try assertCommitted(disk)
+    }
+
+    func testOldReadyMarkerBindsOnlyAuthenticatedBytesWithoutRewrite() throws {
+        let secrets = MemoryLogSecrets()
+        let disk = temporaryDisk(secrets: secrets)
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        _ = try disk.load()
+        let entry = LogEntry(message: "Synthetic old development record")
+        try disk.save([entry], replacing: [])
+        let valid = try Data(contentsOf: disk.file)
+        let key = secrets.items[.key]
+        secrets.items[.marker] = LogInitialization.ready.bytes
+        var corrupted = valid
+        corrupted[corrupted.count - 1] ^= 1
+        try corrupted.write(to: disk.file)
+        XCTAssertThrowsError(try disk.load())
+        XCTAssertEqual(secrets.items[.marker], LogInitialization.ready.bytes)
+        XCTAssertEqual(try Data(contentsOf: disk.file), corrupted)
+        try valid.write(to: disk.file)
+        secrets.failFinalize = true
+        XCTAssertThrowsError(try disk.load())
+        XCTAssertEqual(secrets.items[.marker], LogInitialization.ready.bytes)
+        XCTAssertEqual(try Data(contentsOf: disk.file), valid)
+        secrets.failFinalize = false
+        XCTAssertEqual(try disk.load(), [entry])
+        XCTAssertEqual(try Data(contentsOf: disk.file), valid)
+        XCTAssertEqual(secrets.items[.key], key)
+        try assertCommitted(disk)
+    }
+
+    func testInterruptedSaveBeforeReplacementRecoversExactPriorBytes() throws {
+        let secrets = MemoryLogSecrets()
+        var disk = temporaryDisk(secrets: secrets)
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        _ = try disk.load()
+        let before = try Data(contentsOf: disk.file)
+        let oldMarker = secrets.items[.marker]
+        let key = try XCTUnwrap(secrets.items[.key])
+        let entry = LogEntry(message: "Synthetic pending write")
+        var candidate: Data?
+        disk.replaceFile = { bytes, _ in candidate = bytes; throw LogError.unavailable }
+        secrets.failPending = true
+        XCTAssertThrowsError(try disk.save([entry], replacing: []))
+        XCTAssertNil(candidate)
+        XCTAssertEqual(secrets.items[.marker], oldMarker)
+        XCTAssertEqual(try Data(contentsOf: disk.file), before)
+        secrets.failPending = false
+        secrets.failFinalize = true
+        XCTAssertThrowsError(try disk.save([entry], replacing: [])) { error in
+            guard case .some(.commitUncertain) = error as? LogError else { return XCTFail("Expected uncertain save") }
+        }
+        let intended = try XCTUnwrap(candidate)
+        let pending = LogInitialization.writing(SecureLogCodec.digest(before), SecureLogCodec.digest(intended)).bytes
+        XCTAssertEqual(secrets.items[.marker], pending)
+        XCTAssertEqual(try Data(contentsOf: disk.file), before)
+        secrets.failFinalize = false
+        let unrelated = try SecureLogCodec.seal(LegacyLogCodec.encode([entry]), key: key)
+        XCTAssertNotEqual(unrelated, intended)
+        try unrelated.write(to: disk.file)
+        XCTAssertThrowsError(try disk.load())
+        XCTAssertEqual(secrets.items[.marker], pending)
+        XCTAssertEqual(try Data(contentsOf: disk.file), unrelated)
+        try before.write(to: disk.file)
+        XCTAssertEqual(try disk.load(), [])
+        XCTAssertEqual(try Data(contentsOf: disk.file), before)
+        try assertCommitted(disk)
+    }
+
+    func testInterruptedSaveAfterReplacementRecoversExactNewBytes() throws {
+        let secrets = MemoryLogSecrets()
+        let disk = temporaryDisk(secrets: secrets)
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        _ = try disk.load()
+        let before = try Data(contentsOf: disk.file)
+        let entry = LogEntry(message: "Synthetic committed write")
+        secrets.failFinalize = true
+        XCTAssertThrowsError(try disk.save([entry], replacing: [])) { error in
+            guard case .some(.commitUncertain) = error as? LogError else { return XCTFail("Expected uncertain save") }
+        }
+        let after = try Data(contentsOf: disk.file)
+        XCTAssertNotEqual(before, after)
+        XCTAssertEqual(secrets.items[.marker], LogInitialization.writing(SecureLogCodec.digest(before), SecureLogCodec.digest(after)).bytes)
+        // No mutation is allowed while a transaction awaits reconciliation.
+        XCTAssertThrowsError(try disk.save([], replacing: [entry]))
+        XCTAssertEqual(try Data(contentsOf: disk.file), after)
+        secrets.failFinalize = false
+        XCTAssertEqual(try disk.load(), [entry])
+        XCTAssertEqual(try Data(contentsOf: disk.file), after)
+        try assertCommitted(disk)
+        try before.write(to: disk.file)
+        XCTAssertThrowsError(try disk.load())
+        XCTAssertEqual(try Data(contentsOf: disk.file), before)
+    }
+
+    func testWriterThrowsAfterReplacementButExactCommitIsRecognized() throws {
+        var disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        _ = try disk.load()
+        let write = disk.replaceFile
+        disk.replaceFile = { bytes, url in try write(bytes, url); throw LogError.unavailable }
+        let entry = LogEntry(message: "Synthetic exact committed result")
+        try disk.save([entry], replacing: [])
+        XCTAssertEqual(try disk.load(), [entry])
+        try assertCommitted(disk)
+    }
+
+    @MainActor
+    func testUncertainSaveRevokesSessionAndOldCallbacksCannotRetry() async throws {
+        let secrets = MemoryLogSecrets()
+        let disk = temporaryDisk(secrets: secrets)
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }) { disk }
+        let session = store.sessionID
+        try store.add("Previous", session: session)
+        let original = store.entries
+        secrets.failFinalize = true
+        XCTAssertThrowsError(try store.add("Uncertain", session: session))
+        XCTAssertTrue(store.loadFailed)
+        XCTAssertNotEqual(store.sessionID, session)
+        XCTAssertEqual(store.entries, original)
+        let bytes = try Data(contentsOf: disk.file)
+        XCTAssertThrowsError(try store.add("Must not retry", session: store.sessionID))
+        secrets.failFinalize = false
+        store.reload()
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertEqual(store.entries.count, 2)
+        XCTAssertTrue(store.entries.contains { $0.message == "Uncertain" })
+        XCTAssertThrowsError(try store.add("Stale callback", session: session))
+        XCTAssertEqual(try Data(contentsOf: disk.file), bytes)
+        try assertCommitted(disk)
+    }
+
+    @MainActor
+    func testDefiniteReplacementFailureRetainsPublishedSnapshotAndSession() async throws {
+        var disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let write = disk.replaceFile
+        var failWrite = false
+        disk.replaceFile = { bytes, url in
+            if failWrite { throw LogError.unavailable }
+            try write(bytes, url)
+        }
+        let store = LogStore(dataAvailable: { true }) { disk }
+        let session = store.sessionID
+        try store.add("Previous", session: session)
+        let original = store.entries
+        let bytes = try Data(contentsOf: disk.file)
+        failWrite = true
+        XCTAssertThrowsError(try store.add("Retry", session: session)) { error in
+            guard case .some(.writeFailed) = error as? LogError else { return XCTFail("Expected definite uncommitted save") }
+        }
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertEqual(store.sessionID, session)
+        XCTAssertEqual(store.entries, original)
+        XCTAssertEqual(try Data(contentsOf: disk.file), bytes)
+        try assertCommitted(disk)
+        failWrite = false
+        try store.add("Retry", session: session)
+        XCTAssertEqual(store.entries.count, 2)
+    }
+
+    @MainActor
+    func testExportReauthenticatesAndIntegrityFailureRevokesPendingShares() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }) { disk }
+        let session = store.sessionID
+        try store.add("Synthetic share", session: session)
+        let entry = try XCTUnwrap(store.entries.first)
+        let file = try store.makeExport(selected: [entry.id], format: .text, session: session)
+        defer { file.cleanup() }
+        let valid = try Data(contentsOf: disk.file)
+        let marker = try disk.secrets.read(.marker)
+        var damaged = valid
+        damaged[damaged.count - 1] ^= 1
+        try damaged.write(to: disk.file)
+        XCTAssertThrowsError(try store.makeExport(selected: [entry.id], format: .json, session: session))
+        XCTAssertTrue(store.loadFailed)
+        XCTAssertNotEqual(store.sessionID, session)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+        XCTAssertEqual(try Data(contentsOf: disk.file), damaged)
+        XCTAssertEqual(try disk.secrets.read(.marker), marker)
+        try valid.write(to: disk.file)
+        store.reload()
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertEqual(store.entries, [entry])
+        XCTAssertThrowsError(try store.makeExport(selected: [entry.id], format: .text, session: session))
+        XCTAssertThrowsError(try store.edit(entry.id, message: "Stale editor", session: session))
+        XCTAssertEqual(try Data(contentsOf: disk.file), valid)
+    }
+
 }
 
 // Test-only keychain substitute. Never used by the app or persisted to disk.
@@ -783,6 +1007,7 @@ private final class MemoryLogSecrets: LogSecrets {
     var failReads = false
     var failInsert: LogSecret?
     var failFinalize = false
+    var failPending = false
 
     func read(_ item: LogSecret) throws -> Data? {
         if failReads { throw LogError.keyUnavailable }
@@ -792,8 +1017,10 @@ private final class MemoryLogSecrets: LogSecrets {
         guard item != failInsert, items[item] == nil else { throw LogError.keyUnavailable }
         items[item] = data
     }
-    func finalizeMarker() throws {
-        guard !failFinalize, items[.marker] != nil else { throw LogError.keyUnavailable }
-        items[.marker] = LogInitialization.ready.bytes
+    func replaceMarker(_ next: LogInitialization, replacing previous: LogInitialization) throws {
+        guard items[.marker] == previous.bytes else { throw LogError.inconsistentStore }
+        if case .committed = next, failFinalize { throw LogError.keyUnavailable }
+        if case .writing = next, failPending { throw LogError.keyUnavailable }
+        items[.marker] = next.bytes
     }
 }

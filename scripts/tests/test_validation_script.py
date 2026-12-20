@@ -11,7 +11,7 @@ from fixtures import BASELINE, ROOT, baseline_tree, case, tree, summary
 
 
 # Keep the original 21 identities immutable in the baseline fixture. The
-# shell's synthetic success must include the twelve storage and nine privacy tests.
+# shell's synthetic success must include storage, privacy and journal tests.
 STORAGE_METHODS = (
     "testEncryptedRoundTripNonceUnicodeAndEmptyDeletion",
     "testAuthenticatedHeaderNonceCiphertextTagAndTruncationReject",
@@ -37,7 +37,17 @@ PRIVACY_METHODS = (
     "testWindowCoverOpaqueModalIdempotentAndIndependent",
     "testPerScenePrivacyDecisionNeverUncoversInactiveOrLockedScene",
 )
-CURRENT = BASELINE + ["TimeTraceTests/LogTests/" + method for method in STORAGE_METHODS + PRIVACY_METHODS]
+JOURNAL_METHODS = (
+    "testCommittedMarkerRejectsAuthenticatedFileReplay",
+    "testOldReadyMarkerBindsOnlyAuthenticatedBytesWithoutRewrite",
+    "testInterruptedSaveBeforeReplacementRecoversExactPriorBytes",
+    "testInterruptedSaveAfterReplacementRecoversExactNewBytes",
+    "testWriterThrowsAfterReplacementButExactCommitIsRecognized",
+    "testUncertainSaveRevokesSessionAndOldCallbacksCannotRetry",
+    "testDefiniteReplacementFailureRetainsPublishedSnapshotAndSession",
+    "testExportReauthenticatesAndIntegrityFailureRevokesPendingShares",
+)
+CURRENT = BASELINE + ["TimeTraceTests/LogTests/" + method for method in STORAGE_METHODS + PRIVACY_METHODS + JOURNAL_METHODS]
 
 
 def current_tree():
@@ -147,6 +157,14 @@ fi
             for _, suite, method in (line.split("/") for line in storage)))))
         self.summary.write_text(json.dumps(dict(summary(), totalTestCount=len(storage),
                                                 passedTests=len(storage))))
+        self.assert_blocked()
+
+    def test_prior_privacy_candidate_does_not_qualify_journal_tests(self):
+        previous = BASELINE + ["TimeTraceTests/LogTests/" + method for method in STORAGE_METHODS + PRIVACY_METHODS]
+        self.tree.write_text(json.dumps(tree(*(case(method, suite=suite)
+            for _, suite, method in (line.split("/") for line in previous)))))
+        self.summary.write_text(json.dumps(dict(summary(), totalTestCount=len(previous),
+                                                passedTests=len(previous))))
         self.assert_blocked()
 
     def test_missing_xcresult_tree_blocks_success(self):

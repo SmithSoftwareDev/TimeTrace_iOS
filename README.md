@@ -66,7 +66,11 @@ upgrades can find previously saved logs and clean up old temporary exports.
   marker; incomplete transactions reconcile only matching original bytes or
   verified authenticated replacements. No plaintext staging copy is created.
   Oversized logs are not truncated or reset. Changes publish only after atomic
-  replacement succeeds. The app requests complete file protection for the log
+  replacement and finalized ciphertext binding both succeed. The device-only
+  Keychain marker detects older authenticated-file replay after a completed
+  commit; interrupted writes accept only the two recorded exact candidates.
+  An uncertain write requires reloading and checking the saved log before
+  retrying. The app requests complete file protection for the log
   and temporary exports and excludes the log directory from backup. Hardware
   verification remains mandatory. No cloud sync is implemented.
 - The app covers inactive app windows, including presented sheets, with a

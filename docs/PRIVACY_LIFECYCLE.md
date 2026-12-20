@@ -23,11 +23,18 @@ review and physical acceptance. See [SECURITY.md](../SECURITY.md).
   storage; do not reset on failure. Recheck availability after loading or a
   write. If a write already committed at a lock, publish nothing until reload.
 - Keep registered temporary export files in the store, keyed by unique file
-  URL. Check selected IDs against current records and recheck state after
+  URL. Check selected IDs against current records, authenticate the exact file
+  against the committed marker and cached records, and recheck state after
   export generation. On lock drop the registry and attempt each cleanup;
   retry abandoned-file removal on unlock and at launch. Delayed share
   completions clean only their registered URL, never a newer share. No
   guarantee is made about copies already handed to external destinations.
+- Integrity or ambiguous-commit failures revoke the editing/sharing session
+  and remove registered exports. The last published snapshot is retained in
+  memory for the failed-write contract, but the UI exposes only the retry
+  screen. Reload authenticates the recovered transaction; an old callback
+  cannot retry after recovery. Ordinary confirmed-uncommitted failures retain
+  the draft and current session. The protected-data lock always clears entries.
 
 ## Window presentation
 
