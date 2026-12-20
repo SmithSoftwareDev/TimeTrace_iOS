@@ -1,0 +1,81 @@
+name: TimeTrace Phase B3 journal qualification
+on:
+  push:
+    branches: [ci/qualify-phase-b3]
+    paths: ['.github/workflows/qualify-phase-b3.yml']
+permissions:
+  contents: read
+concurrency:
+  group: timetrace-native-validation
+  cancel-in-progress: false
+env:
+  EXPECTED_SOURCE: 'f098b0b6205c47c3a0b2bb55a664bc6728e18564'
+  EXPECTED_TREE: '44421cdc2b497d31d92edfdfa58f36cf98a4ff46'
+jobs:
+  current:
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.ref == 'refs/heads/ci/qualify-phase-b3' && github.event.repository.private == false }}
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout CI harness at exact workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+      - name: Checkout exact integrated candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EXPECTED_SOURCE }}
+          path: source
+          persist-credentials: false
+      - name: Verify revisions and portable regressions
+        working-directory: source
+        shell: bash
+        run: |
+          test "$(git -C ../harness rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C ../harness status --porcelain)"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          test -z "$(git status --porcelain)"
+          bash -n scripts/validate-ios.sh
+          python3 -m unittest discover -s scripts/tests -v
+      - name: Run current simulator integrated suite
+        working-directory: source
+        shell: bash
+        run: python3 ../harness/.github/ci/phase_b2.py current
+  boundary:
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.ref == 'refs/heads/ci/qualify-phase-b3' && github.event.repository.private == false }}
+    needs: current
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [floor, release]
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout CI harness at exact workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+      - name: Checkout exact integrated candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.EXPECTED_SOURCE }}
+          path: source
+          persist-credentials: false
+      - name: Verify immutable revisions
+        working-directory: source
+        shell: bash
+        run: |
+          test "$(git -C ../harness rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C ../harness status --porcelain)"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          test -z "$(git status --porcelain)"
+      - name: Run boundary qualification
+        working-directory: source
+        shell: bash
+        run: python3 ../harness/.github/ci/phase_b2.py ${{ matrix.mode }}
