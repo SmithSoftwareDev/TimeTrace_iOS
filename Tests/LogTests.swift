@@ -2,6 +2,7 @@
 import XCTest
 import CryptoKit
 import Security
+import UIKit
 @testable import TimeTrace
 
 final class LogTests: XCTestCase {
@@ -70,15 +71,15 @@ final class LogTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: disk.directory) }
         let first = LogStore { disk }
         let instant = Date(timeIntervalSince1970: 1_700_000_000.123)
-        try first.add("12ft", at: instant)
+        try first.add("12ft", at: instant, session: first.sessionID)
         let original = try XCTUnwrap(first.entries.first)
-        try first.edit(original.id, message: "13ft")
+        try first.edit(original.id, message: "13ft", session: first.sessionID)
         let relaunched = LogStore { disk }
         let edited = try XCTUnwrap(relaunched.entries.first)
         XCTAssertEqual(edited.id, original.id)
         XCTAssertEqual(edited.createdAt, instant)
         XCTAssertEqual(edited.message, "13ft")
-        try relaunched.delete(edited.id)
+        try relaunched.delete(edited.id, session: relaunched.sessionID)
         XCTAssertTrue(LogStore { disk }.entries.isEmpty)
     }
 
@@ -91,7 +92,7 @@ final class LogTests: XCTestCase {
         try invalid.write(to: disk.file)
         let store = LogStore { disk }
         XCTAssertTrue(store.loadFailed)
-        XCTAssertThrowsError(try store.add("Must not replace old file"))
+        XCTAssertThrowsError(try store.add("Must not replace old file", session: store.sessionID))
         XCTAssertEqual(try Data(contentsOf: disk.file), invalid)
     }
 
@@ -100,13 +101,13 @@ final class LogTests: XCTestCase {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
         let store = LogStore { disk }
-        try store.add("Original")
+        try store.add("Original", session: store.sessionID)
         let original = store.entries
         try FileManager.default.removeItem(at: disk.file)
         // A nonempty directory at the file path cannot be atomically replaced by a file.
         try FileManager.default.createDirectory(at: disk.file, withIntermediateDirectories: true)
         try Data([1]).write(to: disk.file.appendingPathComponent("keep"))
-        XCTAssertThrowsError(try store.add("Unsaved"))
+        XCTAssertThrowsError(try store.add("Unsaved", session: store.sessionID))
         XCTAssertEqual(store.entries, original)
     }
 
@@ -133,13 +134,13 @@ final class LogTests: XCTestCase {
         let store = LogStore { disk }
         let earlier = Date(timeIntervalSince1970: 100)
         let later = Date(timeIntervalSince1970: 200)
-        try store.add("Early", at: earlier)
-        try store.add("Late", at: later)
+        try store.add("Early", at: earlier, session: store.sessionID)
+        try store.add("Late", at: later, session: store.sessionID)
         let original = try XCTUnwrap(store.entries.last)
         XCTAssertEqual(original.timestamp, original.createdAt)
 
         let corrected = earlier.addingTimeInterval(-20)
-        try store.edit(original.id, message: "Corrected", timestamp: corrected)
+        try store.edit(original.id, message: "Corrected", timestamp: corrected, session: store.sessionID)
         let reopened = LogStore { disk }
         let entry = try XCTUnwrap(reopened.entries.first)
         XCTAssertEqual(entry.id, original.id)
@@ -148,10 +149,10 @@ final class LogTests: XCTestCase {
         XCTAssertEqual(entry.message, "Corrected")
 
         // Message-only editing preserves a previous correction.
-        try reopened.edit(entry.id, message: "Renamed")
+        try reopened.edit(entry.id, message: "Renamed", session: reopened.sessionID)
         XCTAssertEqual(reopened.entries.first?.timestamp, corrected)
         // Resetting uses the exact original creation instant.
-        try reopened.edit(entry.id, message: "Renamed", timestamp: entry.createdAt)
+        try reopened.edit(entry.id, message: "Renamed", timestamp: entry.createdAt, session: reopened.sessionID)
         XCTAssertEqual(reopened.entries.last?.id, original.id)
         XCTAssertEqual(reopened.entries.last?.timestamp, later)
         XCTAssertEqual(try disk.load(), reopened.entries)
@@ -194,7 +195,7 @@ final class LogTests: XCTestCase {
                                                 allowV1: false), [migrated])
 
         let corrected = initialTime.addingTimeInterval(-3600)
-        try store.edit(oldID, message: "Legacy", timestamp: corrected)
+        try store.edit(oldID, message: "Legacy", timestamp: corrected, session: store.sessionID)
         let ciphertext = try Data(contentsOf: disk.file)
         XCTAssertTrue(ciphertext.starts(with: SecureLogCodec.header))
         let raw = try JSONSerialization.jsonObject(with: SecureLogCodec.open(ciphertext, key: key))
@@ -219,7 +220,7 @@ final class LogTests: XCTestCase {
         try bytes.write(to: disk.file)
         let store = LogStore { disk }
         XCTAssertTrue(store.loadFailed)
-        XCTAssertThrowsError(try store.add("Do not overwrite"))
+        XCTAssertThrowsError(try store.add("Do not overwrite", session: store.sessionID))
         XCTAssertEqual(try Data(contentsOf: disk.file), bytes)
     }
 
@@ -228,13 +229,13 @@ final class LogTests: XCTestCase {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
         let store = LogStore { disk }
-        try store.add("Original", at: Date(timeIntervalSince1970: 100))
+        try store.add("Original", at: Date(timeIntervalSince1970: 100), session: store.sessionID)
         let original = try XCTUnwrap(store.entries.first)
         try FileManager.default.removeItem(at: disk.file)
         try FileManager.default.createDirectory(at: disk.file, withIntermediateDirectories: true)
         try Data([1]).write(to: disk.file.appendingPathComponent("keep"))
         XCTAssertThrowsError(try store.edit(original.id, message: "Unsaved",
-                                           timestamp: Date(timeIntervalSince1970: 90)))
+                                           timestamp: Date(timeIntervalSince1970: 90), session: store.sessionID))
         XCTAssertEqual(store.entries, [original])
     }
 
@@ -527,6 +528,251 @@ final class LogTests: XCTestCase {
         let reopened = LogDisk(directory: disk.directory, excludeFromBackup: false,
                                secrets: KeychainLogSecrets(service: service))
         XCTAssertEqual(try reopened.load(), [entry])
+    }
+
+    @MainActor
+    func testLockedLaunchDoesNotOpenDiskOrCreateSecrets() async throws {
+        let secrets = MemoryLogSecrets()
+        let disk = temporaryDisk(secrets: secrets)
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        var available = false
+        var opens = 0
+        let store = LogStore(dataAvailable: { available }) { opens += 1; return disk }
+        XCTAssertTrue(store.protectedDataLocked)
+        XCTAssertTrue(store.entries.isEmpty)
+        XCTAssertEqual(opens, 0)
+        XCTAssertTrue(secrets.items.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: disk.directory.path))
+        store.reload()
+        XCTAssertThrowsError(try store.add("Must not open", session: store.sessionID))
+        XCTAssertEqual(opens, 0)
+        available = true
+        store.reload() // An ordinary retry must not clear the early lock latch.
+        XCTAssertEqual(opens, 0)
+        store.reconcileProtectedData()
+        XCTAssertFalse(store.protectedDataLocked)
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertEqual(opens, 1)
+        XCTAssertEqual(secrets.items[.marker], LogInitialization.ready.bytes)
+    }
+
+    @MainActor
+    func testEarlyLockClearsEntriesAndRejectsEveryMutationAndShare() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }) { disk }
+        let before = store.sessionID
+        try store.add("Fictional", session: before)
+        let original = try XCTUnwrap(store.entries.first)
+        let bytes = try Data(contentsOf: disk.file)
+        // The OS query can still be true during its will-lock notification.
+        store.protectedDataWillBecomeUnavailable()
+        let revoked = store.sessionID
+        XCTAssertNotEqual(revoked, before)
+        XCTAssertTrue(store.protectedDataLocked)
+        XCTAssertTrue(store.entries.isEmpty)
+        store.protectedDataWillBecomeUnavailable()
+        XCTAssertEqual(store.sessionID, revoked)
+        store.reload()
+        XCTAssertTrue(store.entries.isEmpty)
+        XCTAssertThrowsError(try store.add("Unsaved", session: revoked))
+        XCTAssertThrowsError(try store.edit(original.id, message: "Unsaved", session: revoked))
+        XCTAssertThrowsError(try store.delete(original.id, session: revoked))
+        XCTAssertThrowsError(try store.makeExport(selected: [original.id], format: .text, session: revoked))
+        XCTAssertEqual(try Data(contentsOf: disk.file), bytes)
+        store.reconcileProtectedData()
+        XCTAssertTrue(store.protectedDataLocked) // True query alone is not proof of unlock.
+        store.reconcileProtectedData(confirmedUnlock: true)
+        XCTAssertEqual(store.entries, [original])
+        XCTAssertFalse(store.loadFailed)
+        for stale in [before] {
+            XCTAssertThrowsError(try store.add("Stale", session: stale))
+            XCTAssertThrowsError(try store.edit(original.id, message: "Stale", session: stale))
+            XCTAssertThrowsError(try store.delete(original.id, session: stale))
+            XCTAssertThrowsError(try store.makeExport(selected: [original.id], format: .json, session: stale))
+        }
+        XCTAssertEqual(try Data(contentsOf: disk.file), bytes)
+        try store.edit(original.id, message: "New session", session: store.sessionID)
+        XCTAssertEqual(store.entries.first?.message, "New session")
+    }
+
+    @MainActor
+    func testActualAvailabilityRecheckedBeforeAccessAndAfterFailedUnlock() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        var available = true
+        let store = LogStore(dataAvailable: { available }) { disk }
+        try store.add("Fictional", session: store.sessionID)
+        let original = store.entries
+        let bytes = try Data(contentsOf: disk.file)
+        available = false // Simulate a missed will-lock notification.
+        XCTAssertThrowsError(try store.add("Unsaved", session: store.sessionID))
+        XCTAssertTrue(store.protectedDataLocked)
+        XCTAssertTrue(store.entries.isEmpty)
+        store.reconcileProtectedData() // OS still reports unavailable.
+        XCTAssertTrue(store.protectedDataLocked)
+        XCTAssertEqual(try Data(contentsOf: disk.file), bytes)
+        available = true
+        store.reconcileProtectedData()
+        XCTAssertFalse(store.protectedDataLocked)
+        XCTAssertEqual(store.entries, original)
+    }
+
+    @MainActor
+    func testLockDuringCommittedWriteDoesNotPublishAndUnlockReloadsExactBytes() async throws {
+        var disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        var available = true
+        var lockOnWrite = false
+        let write = disk.replaceFile
+        disk.replaceFile = { data, url in
+            try write(data, url)
+            if lockOnWrite { available = false }
+        }
+        let store = LogStore(dataAvailable: { available }) { disk }
+        let oldSession = store.sessionID
+        try store.add("Before lock", session: oldSession)
+        let first = try XCTUnwrap(store.entries.first)
+        lockOnWrite = true
+        XCTAssertThrowsError(try store.add("Committed at lock", session: oldSession))
+        XCTAssertTrue(store.protectedDataLocked)
+        XCTAssertTrue(store.entries.isEmpty)
+        let committed = try Data(contentsOf: disk.file)
+        XCTAssertTrue(committed.starts(with: SecureLogCodec.header))
+        available = true
+        lockOnWrite = false
+        store.reconcileProtectedData()
+        XCTAssertEqual(store.entries.count, 2)
+        XCTAssertTrue(store.entries.contains(first))
+        XCTAssertTrue(store.entries.contains { $0.message == "Committed at lock" })
+        XCTAssertEqual(try Data(contentsOf: disk.file), committed)
+        XCTAssertThrowsError(try store.add("Duplicate stale action", session: oldSession))
+    }
+
+    @MainActor
+    func testUnlockCorruptCiphertextFailsClosedWithoutReset() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }) { disk }
+        try store.add("Fictional", session: store.sessionID)
+        let original = try Data(contentsOf: disk.file)
+        store.protectedDataWillBecomeUnavailable()
+        var damaged = original
+        damaged[damaged.count - 1] ^= 1
+        try damaged.write(to: disk.file)
+        store.reconcileProtectedData(confirmedUnlock: true)
+        XCTAssertFalse(store.protectedDataLocked)
+        XCTAssertTrue(store.loadFailed)
+        XCTAssertEqual(store.entries, [])
+        XCTAssertThrowsError(try store.add("No reset", session: store.sessionID))
+        XCTAssertEqual(try Data(contentsOf: disk.file), damaged)
+        try original.write(to: disk.file)
+        store.reload()
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertEqual(store.entries.first?.message, "Fictional")
+    }
+
+    @MainActor
+    func testLockCleansRegisteredExportsAndStaleCompletionCannotAffectNewShare() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }) { disk }
+        let oldSession = store.sessionID
+        try store.add("Selected fictional record", at: Date(timeIntervalSince1970: 1), session: oldSession)
+        try store.add("Not selected", at: Date(timeIntervalSince1970: 2), session: oldSession)
+        let a = try XCTUnwrap(store.entries.first)
+        let b = try XCTUnwrap(store.entries.last)
+        let old = try store.makeExport(selected: [a.id], format: .text, session: oldSession)
+        defer { old.cleanup() }
+        let other = try store.makeExport(selected: [b.id], format: .json, session: oldSession)
+        defer { other.cleanup() }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: old.url.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.url.path))
+        store.protectedDataWillBecomeUnavailable()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.url.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: other.url.path))
+        store.reconcileProtectedData(confirmedUnlock: true)
+        XCTAssertThrowsError(try store.makeExport(selected: [a.id], format: .text, session: oldSession))
+        let fresh = try store.makeExport(selected: [a.id], format: .text, session: store.sessionID)
+        defer { fresh.cleanup() }
+        XCTAssertNotEqual(fresh.id, old.id)
+        store.finishExport(old) // A late pre-lock callback.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fresh.url.path))
+        let text = try String(contentsOf: fresh.url, encoding: .utf8)
+        XCTAssertTrue(text.contains(a.message))
+        XCTAssertFalse(text.contains(b.message))
+        store.finishExport(fresh)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fresh.url.path))
+    }
+
+    @MainActor
+    func testProtectedDataNotificationsSynchronousAndSweepOnUnlockOnly() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        var available = true
+        let store = LogStore(dataAvailable: { available }) { disk }
+        try store.add("Fictional", session: store.sessionID)
+        let records = store.entries
+        let center = NotificationCenter()
+        var sweeps = 0
+        let privacy = AppPrivacyCoordinator(store: store, center: center,
+                                            scenes: { [] }, sweepExports: { sweeps += 1 })
+        defer { withExtendedLifetime(privacy) {} }
+        XCTAssertEqual(sweeps, 1)
+        center.post(name: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil)
+        XCTAssertTrue(store.protectedDataLocked)
+        XCTAssertTrue(store.entries.isEmpty)
+        privacy.reconcile()
+        XCTAssertTrue(store.protectedDataLocked)
+        available = false
+        center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        XCTAssertTrue(store.protectedDataLocked)
+        XCTAssertEqual(sweeps, 1)
+        available = true
+        center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        XCTAssertFalse(store.protectedDataLocked)
+        XCTAssertEqual(store.entries, records)
+        XCTAssertEqual(sweeps, 2)
+        center.post(name: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil)
+        XCTAssertEqual(sweeps, 2)
+    }
+
+    @MainActor
+    func testWindowCoverOpaqueModalIdempotentAndIndependent() async throws {
+        let a = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 640))
+        let b = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let body = UIView(frame: a.bounds)
+        a.addSubview(body)
+        let keyBefore = a.isKeyWindow
+        SceneWindowShield.cover(a)
+        SceneWindowShield.cover(b)
+        let cover = try XCTUnwrap(a.subviews.last as? PrivacyCoverView)
+        XCTAssertTrue(cover.isOpaque)
+        XCTAssertTrue(cover.isUserInteractionEnabled)
+        XCTAssertTrue(cover.accessibilityViewIsModal)
+        XCTAssertEqual(cover.frame, a.bounds)
+        XCTAssertEqual(a.isKeyWindow, keyBefore)
+        a.addSubview(UIView(frame: a.bounds)) // Simulate a later presentation layer.
+        SceneWindowShield.cover(a)
+        XCTAssertTrue(a.subviews.last === cover)
+        XCTAssertEqual(a.subviews.filter { $0 is PrivacyCoverView }.count, 1)
+        SceneWindowShield.uncover(a)
+        XCTAssertTrue(a.subviews.contains(body))
+        XCTAssertFalse(a.subviews.contains { $0 is PrivacyCoverView })
+        XCTAssertTrue(b.subviews.contains { $0 is PrivacyCoverView })
+        SceneWindowShield.uncover(b)
+        XCTAssertFalse(b.subviews.contains { $0 is PrivacyCoverView })
+    }
+
+    @MainActor
+    func testPerScenePrivacyDecisionNeverUncoversInactiveOrLockedScene() async {
+        XCTAssertFalse(SceneWindowShield.shouldCover(locked: false, state: .foregroundActive, deactivating: false, presentationReady: true))
+        XCTAssertTrue(SceneWindowShield.shouldCover(locked: false, state: .foregroundActive, deactivating: false, presentationReady: false))
+        XCTAssertTrue(SceneWindowShield.shouldCover(locked: true, state: .foregroundActive, deactivating: false, presentationReady: true))
+        XCTAssertTrue(SceneWindowShield.shouldCover(locked: false, state: .foregroundActive, deactivating: true, presentationReady: true))
+        XCTAssertTrue(SceneWindowShield.shouldCover(locked: false, state: .foregroundInactive, deactivating: false, presentationReady: true))
+        XCTAssertTrue(SceneWindowShield.shouldCover(locked: false, state: .background, deactivating: false, presentationReady: true))
+        XCTAssertTrue(SceneWindowShield.shouldCover(locked: false, state: .unattached, deactivating: false, presentationReady: true))
     }
 
 }
