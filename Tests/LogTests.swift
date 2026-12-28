@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import XCTest
 import CryptoKit
+import Darwin
 import Security
+import LocalAuthentication
 import UIKit
 @testable import TimeTrace
 
@@ -149,18 +151,18 @@ final class LogTests: XCTestCase {
     func testAddEditDeleteAndRelaunch() async throws {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        let first = LogStore { disk }
+        let first = LogStore(makeDisk: { disk })
         let instant = Date(timeIntervalSince1970: 1_700_000_000.123)
         try first.add("12ft", at: instant, session: first.sessionID)
         let original = try XCTUnwrap(first.entries.first)
         try first.edit(original.id, message: "13ft", session: first.sessionID)
-        let relaunched = LogStore { disk }
+        let relaunched = LogStore(makeDisk: { disk })
         let edited = try XCTUnwrap(relaunched.entries.first)
         XCTAssertEqual(edited.id, original.id)
         XCTAssertEqual(edited.createdAt, instant)
         XCTAssertEqual(edited.message, "13ft")
         try relaunched.delete(edited.id, session: relaunched.sessionID)
-        XCTAssertTrue(LogStore { disk }.entries.isEmpty)
+        XCTAssertTrue(LogStore(makeDisk: { disk }).entries.isEmpty)
     }
 
     @MainActor
@@ -170,7 +172,7 @@ final class LogTests: XCTestCase {
         try FileManager.default.createDirectory(at: disk.directory, withIntermediateDirectories: true)
         let invalid = Data("corrupted".utf8)
         try invalid.write(to: disk.file)
-        let store = LogStore { disk }
+        let store = LogStore(makeDisk: { disk })
         XCTAssertTrue(store.loadFailed)
         XCTAssertThrowsError(try store.add("Must not replace old file", session: store.sessionID))
         XCTAssertEqual(try Data(contentsOf: disk.file), invalid)
@@ -180,7 +182,7 @@ final class LogTests: XCTestCase {
     func testFailedWriteDoesNotPublishChanges() async throws {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        let store = LogStore { disk }
+        let store = LogStore(makeDisk: { disk })
         try store.add("Original", session: store.sessionID)
         let original = store.entries
         try FileManager.default.removeItem(at: disk.file)
@@ -197,7 +199,7 @@ final class LogTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: disk.directory) }
         try FileManager.default.createDirectory(at: disk.directory, withIntermediateDirectories: true)
         try Data([0]).write(to: disk.file)
-        let store = LogStore { disk }
+        let store = LogStore(makeDisk: { disk })
         XCTAssertTrue(store.loadFailed)
         let entry = LogEntry(message: "Recovered")
         // Restore a known-good legacy fixture externally; the app must never
@@ -211,7 +213,7 @@ final class LogTests: XCTestCase {
     func testTimestampCorrectionReordersAndSurvivesRelaunch() async throws {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        let store = LogStore { disk }
+        let store = LogStore(makeDisk: { disk })
         let earlier = Date(timeIntervalSince1970: 100)
         let later = Date(timeIntervalSince1970: 200)
         try store.add("Early", at: earlier, session: store.sessionID)
@@ -221,7 +223,7 @@ final class LogTests: XCTestCase {
 
         let corrected = earlier.addingTimeInterval(-20)
         try store.edit(original.id, message: "Corrected", timestamp: corrected, session: store.sessionID)
-        let reopened = LogStore { disk }
+        let reopened = LogStore(makeDisk: { disk })
         let entry = try XCTUnwrap(reopened.entries.first)
         XCTAssertEqual(entry.id, original.id)
         XCTAssertEqual(entry.createdAt, later)
@@ -260,7 +262,7 @@ final class LogTests: XCTestCase {
         XCTAssertEqual(legacy.message, "Legacy")
         XCTAssertEqual(try Data(contentsOf: disk.file), bytes) // Codec read is non-destructive.
 
-        let store = LogStore { disk }
+        let store = LogStore(makeDisk: { disk })
         XCTAssertFalse(store.loadFailed)
         let migrated = try XCTUnwrap(store.entries.first)
         XCTAssertEqual(migrated.id, oldID)
@@ -298,7 +300,7 @@ final class LogTests: XCTestCase {
         ]
         let bytes = try JSONSerialization.data(withJSONObject: broken)
         try bytes.write(to: disk.file)
-        let store = LogStore { disk }
+        let store = LogStore(makeDisk: { disk })
         XCTAssertTrue(store.loadFailed)
         XCTAssertThrowsError(try store.add("Do not overwrite", session: store.sessionID))
         XCTAssertEqual(try Data(contentsOf: disk.file), bytes)
@@ -308,7 +310,7 @@ final class LogTests: XCTestCase {
     func testFailedTimestampWriteDoesNotPublishCorrection() async throws {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        let store = LogStore { disk }
+        let store = LogStore(makeDisk: { disk })
         try store.add("Original", at: Date(timeIntervalSince1970: 100), session: store.sessionID)
         let original = try XCTUnwrap(store.entries.first)
         try FileManager.default.removeItem(at: disk.file)
@@ -623,7 +625,7 @@ final class LogTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: disk.directory) }
         var available = false
         var opens = 0
-        let store = LogStore(dataAvailable: { available }) { opens += 1; return disk }
+        let store = LogStore(dataAvailable: { available }, makeDisk: { opens += 1; return disk })
         XCTAssertTrue(store.protectedDataLocked)
         XCTAssertTrue(store.entries.isEmpty)
         XCTAssertEqual(opens, 0)
@@ -646,7 +648,7 @@ final class LogTests: XCTestCase {
     func testEarlyLockClearsEntriesAndRejectsEveryMutationAndShare() async throws {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        let store = LogStore(dataAvailable: { true }) { disk }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
         let before = store.sessionID
         try store.add("Fictional", session: before)
         let original = try XCTUnwrap(store.entries.first)
@@ -687,7 +689,7 @@ final class LogTests: XCTestCase {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
         var available = true
-        let store = LogStore(dataAvailable: { available }) { disk }
+        let store = LogStore(dataAvailable: { available }, makeDisk: { disk })
         try store.add("Fictional", session: store.sessionID)
         let original = store.entries
         let bytes = try Data(contentsOf: disk.file)
@@ -715,7 +717,7 @@ final class LogTests: XCTestCase {
             try write(data, url)
             if lockOnWrite { available = false }
         }
-        let store = LogStore(dataAvailable: { available }) { disk }
+        let store = LogStore(dataAvailable: { available }, makeDisk: { disk })
         let oldSession = store.sessionID
         try store.add("Before lock", session: oldSession)
         let first = try XCTUnwrap(store.entries.first)
@@ -739,7 +741,7 @@ final class LogTests: XCTestCase {
     func testUnlockCorruptCiphertextFailsClosedWithoutReset() async throws {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        let store = LogStore(dataAvailable: { true }) { disk }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
         try store.add("Fictional", session: store.sessionID)
         let original = try Data(contentsOf: disk.file)
         store.protectedDataWillBecomeUnavailable()
@@ -762,7 +764,7 @@ final class LogTests: XCTestCase {
     func testLockCleansRegisteredExportsAndStaleCompletionCannotAffectNewShare() async throws {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        let store = LogStore(dataAvailable: { true }) { disk }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
         let oldSession = store.sessionID
         try store.add("Selected fictional record", at: Date(timeIntervalSince1970: 1), session: oldSession)
         try store.add("Not selected", at: Date(timeIntervalSince1970: 2), session: oldSession)
@@ -796,7 +798,7 @@ final class LogTests: XCTestCase {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
         var available = true
-        let store = LogStore(dataAvailable: { available }) { disk }
+        let store = LogStore(dataAvailable: { available }, makeDisk: { disk })
         try store.add("Fictional", session: store.sessionID)
         let records = store.entries
         let center = NotificationCenter()
@@ -834,7 +836,7 @@ final class LogTests: XCTestCase {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
         var available = true
-        let store = LogStore(dataAvailable: { available }) { disk }
+        let store = LogStore(dataAvailable: { available }, makeDisk: { disk })
         let oldSession = store.sessionID
         try store.add("Synthetic missed lock", session: oldSession)
         let record = try XCTUnwrap(store.entries.first)
@@ -901,7 +903,7 @@ final class LogTests: XCTestCase {
     func testFailedAbandonedSweepWaitsForLiveSharesAndRetries() async throws {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        let store = LogStore(dataAvailable: { true }) { disk }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
         var sweeps = 0
         var canSweep = false
         let privacy = AppPrivacyCoordinator(store: store, center: NotificationCenter(),
@@ -930,7 +932,7 @@ final class LogTests: XCTestCase {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
         var opens = 0
-        let store = LogStore(dataAvailable: { true }) { opens += 1; return disk }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { opens += 1; return disk })
         let session = store.sessionID
         try store.add("Synthetic original", session: session)
         let initial = store.entries
@@ -1146,7 +1148,7 @@ final class LogTests: XCTestCase {
         let secrets = MemoryLogSecrets()
         let disk = temporaryDisk(secrets: secrets)
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        let store = LogStore(dataAvailable: { true }) { disk }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
         let session = store.sessionID
         try store.add("Previous", session: session)
         let original = store.entries
@@ -1177,7 +1179,7 @@ final class LogTests: XCTestCase {
             if failWrite { throw LogError.unavailable }
             try write(bytes, url)
         }
-        let store = LogStore(dataAvailable: { true }) { disk }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
         let session = store.sessionID
         try store.add("Previous", session: session)
         let original = store.entries
@@ -1196,11 +1198,161 @@ final class LogTests: XCTestCase {
         XCTAssertEqual(store.entries.count, 2)
     }
 
+    func testAmbiguousLegacyTimestampPreservesOriginalAndSecrets() throws {
+        for event in [42, NSNull()] as [Any] {
+            let secrets = MemoryLogSecrets()
+            let disk = temporaryDisk(secrets: secrets)
+            defer { try? FileManager.default.removeItem(at: disk.directory) }
+            try FileManager.default.createDirectory(at: disk.directory, withIntermediateDirectories: true)
+            let record: [String: Any] = ["id": UUID().uuidString, "message": "Synthetic",
+                                         "createdAt": 10, "timestamp": event]
+            let source = try JSONSerialization.data(withJSONObject: ["version": 1, "entries": [record]])
+            try source.write(to: disk.file)
+            XCTAssertThrowsError(try disk.load())
+            XCTAssertTrue(try Data(contentsOf: disk.file) == source)
+            XCTAssertTrue(secrets.items.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testHandoffRejectsChangedOrMissingExportWithoutRevokingValidSiblings() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
+        let session = store.sessionID
+        try store.add("Synthetic", session: session)
+        let id = try XCTUnwrap(store.entries.first?.id)
+        let sibling = try store.makeExport(selected: [id], format: .json, session: session)
+        defer { store.finishExport(sibling) }
+        for missing in [false, true] {
+            let file = try store.makeExport(selected: [id], format: .text, session: session)
+            defer { store.finishExport(file) }
+            if missing {
+                try FileManager.default.removeItem(at: file.url)
+            } else {
+                var bytes = try Data(contentsOf: file.url)
+                bytes[0] ^= 1
+                try bytes.write(to: file.url)
+            }
+            XCTAssertFalse(store.canHandoffExport(file, session: session))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+            XCTAssertTrue(store.canHandoffExport(sibling, session: session))
+            XCTAssertEqual(store.sessionID, session)
+        }
+    }
+
+    @MainActor
+    func testHandoffRejectsDeletedRecordAndAllowsNewExport() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
+        let session = store.sessionID
+        try store.add("Synthetic previous entry", session: session)
+        let id = try XCTUnwrap(store.entries.first?.id)
+        let old = try store.makeExport(selected: [id], format: .text, session: session)
+        defer { store.finishExport(old) }
+        try store.delete(id, session: session)
+        XCTAssertFalse(store.canHandoffExport(old, session: session))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.url.path))
+        XCTAssertFalse(store.loadFailed)
+        try store.add("Synthetic new entry", session: session)
+        let newID = try XCTUnwrap(store.entries.first?.id)
+        let fresh = try store.makeExport(selected: [newID], format: .json, session: session)
+        defer { store.finishExport(fresh) }
+        XCTAssertTrue(store.canHandoffExport(fresh, session: session))
+    }
+
+    @MainActor
+    func testHandoffReauthenticatesAndRevokesSessionOnStoreFailure() async throws {
+        let secrets = MemoryLogSecrets()
+        let disk = temporaryDisk(secrets: secrets)
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
+        let session = store.sessionID
+        try store.add("Synthetic", session: session)
+        let id = try XCTUnwrap(store.entries.first?.id)
+        let file = try store.makeExport(selected: [id], format: .text, session: session)
+        defer { store.finishExport(file) }
+        let stored = try Data(contentsOf: disk.file)
+        secrets.failReads = true
+        XCTAssertFalse(store.canHandoffExport(file, session: session))
+        XCTAssertTrue(store.loadFailed)
+        XCTAssertNotEqual(store.sessionID, session)
+        XCTAssertFalse(store.hasRegisteredExports)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+        XCTAssertTrue(try Data(contentsOf: disk.file) == stored)
+        secrets.failReads = false
+        store.reload()
+        XCTAssertEqual(store.entries.first?.id, id)
+    }
+
+    @MainActor
+    func testHandoffRejectsSymlinkAndPreservesTarget() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
+        let session = store.sessionID
+        try store.add("Synthetic", session: session)
+        let id = try XCTUnwrap(store.entries.first?.id)
+        let file = try store.makeExport(selected: [id], format: .text, session: session)
+        defer { store.finishExport(file) }
+        let target = disk.directory.appendingPathComponent("fixture.txt")
+        let bytes = try Data(contentsOf: file.url)
+        try FileManager.default.moveItem(at: file.url, to: target)
+        try FileManager.default.createSymbolicLink(at: file.url, withDestinationURL: target)
+        XCTAssertFalse(store.canHandoffExport(file, session: session))
+        XCTAssertFalse(store.hasRegisteredExports)
+        XCTAssertTrue(try Data(contentsOf: target) == bytes)
+    }
+
+    @MainActor
+    func testHandoffRechecksLockAfterValidation() async throws {
+        var available = true
+        var arm = false
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: {
+            let observed = available
+            if arm { available = false }
+            return observed
+        }, makeDisk: { disk })
+        let session = store.sessionID
+        try store.add("Synthetic", session: session)
+        let id = try XCTUnwrap(store.entries.first?.id)
+        let file = try store.makeExport(selected: [id], format: .text, session: session)
+        defer { store.finishExport(file) }
+        arm = true
+        XCTAssertFalse(store.canHandoffExport(file, session: session))
+        XCTAssertTrue(store.protectedDataLocked)
+        XCTAssertTrue(store.entries.isEmpty)
+        XCTAssertFalse(store.hasRegisteredExports)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+        arm = false
+        available = true
+        store.reconcileProtectedData(confirmedUnlock: true)
+        XCTAssertEqual(store.entries.first?.id, id)
+        XCTAssertNotEqual(store.sessionID, session)
+    }
+
+    @MainActor
+    func testMultiChunkExportIntegrityRejectsAppendedBytes() async throws {
+        let rows = (0..<1200).map { _ in LogEntry(message: String(repeating: "a", count: 250)) }
+        let file = try ExportFiles.make(entries: rows, format: .text)
+        defer { file.cleanup() }
+        let bytes = try Data(contentsOf: file.url)
+        XCTAssertGreaterThan(bytes.count, 256 * 1024)
+        XCTAssertTrue(file.matchesPreparedContents())
+        try (bytes + Data([10])).write(to: file.url)
+        XCTAssertFalse(file.matchesPreparedContents())
+        try Data(bytes.dropLast()).write(to: file.url)
+        XCTAssertFalse(file.matchesPreparedContents())
+    }
+
     @MainActor
     func testExportReauthenticatesAndIntegrityFailureRevokesPendingShares() async throws {
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        let store = LogStore(dataAvailable: { true }) { disk }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
         let session = store.sessionID
         try store.add("Synthetic share", session: session)
         let entry = try XCTUnwrap(store.entries.first)
@@ -1224,6 +1376,851 @@ final class LogTests: XCTestCase {
         XCTAssertThrowsError(try store.makeExport(selected: [entry.id], format: .text, session: session))
         XCTAssertThrowsError(try store.edit(entry.id, message: "Stale editor", session: session))
         XCTAssertEqual(try Data(contentsOf: disk.file), valid)
+    }
+
+    func testAmbiguousKeysNeverRewriteSourceOrInitializeSecrets() throws {
+        let id = UUID().uuidString
+        let entry = #"{"id":"\#(id)","createdAt":10,"timestamp":11,"message":"Synthetic"}"#
+        let inputs = [
+            #"{"version":2,"version":2,"entries":[\#(entry)]}"#,
+            #"{"version":2,"entries":[],"entries":[\#(entry)]}"#,
+            #"{"version":2,"entries":[\#(entry.dropLast()),"message":"Other"}]}"#,
+            #"{"version":2,"entries":[\#(entry.dropLast()),"time\u0073tamp":12}]}"#,
+            #"{"version":2,"entries":[\#(entry.dropLast()),"unknown":true}]}"#,
+            #"{"version":2,"entries":[],"unparsedHistory":[\#(entry)]}"#
+        ]
+        for text in inputs {
+            let secrets = MemoryLogSecrets()
+            let disk = temporaryDisk(secrets: secrets)
+            defer { try? FileManager.default.removeItem(at: disk.directory) }
+            try FileManager.default.createDirectory(at: disk.directory, withIntermediateDirectories: true)
+            let source = Data(text.utf8)
+            try source.write(to: disk.file)
+            XCTAssertThrowsError(try disk.load())
+            XCTAssertTrue(try Data(contentsOf: disk.file) == source)
+            XCTAssertTrue(secrets.items.isEmpty)
+        }
+    }
+
+    func testLinkedStoreDirectoryCannotRedirectMigration() throws {
+        let secrets = MemoryLogSecrets()
+        let disk = temporaryDisk(secrets: secrets)
+        let other = temporaryDisk()
+        let fm = FileManager.default
+        defer {
+            try? fm.removeItem(at: disk.directory)
+            try? fm.removeItem(at: other.directory)
+        }
+        try fm.createDirectory(at: other.directory, withIntermediateDirectories: true)
+        let bytes = try LegacyLogCodec.encode([LogEntry(message: "Disposable")])
+        try bytes.write(to: other.file)
+        try fm.createSymbolicLink(at: disk.directory, withDestinationURL: other.directory)
+        XCTAssertThrowsError(try disk.load())
+        XCTAssertTrue(secrets.items.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: other.file), bytes)
+    }
+
+    @MainActor
+    func testHandoffRejectsLinkedCopyEvenWithIdenticalBytes() async throws {
+        let disk = temporaryDisk()
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: disk.directory) }
+        let store = LogStore(makeDisk: { disk })
+        let session = store.sessionID
+        try store.add("Disposable", session: session)
+        let id = try XCTUnwrap(store.entries.first?.id)
+        let file = try store.makeExport(selected: [id], format: .text, session: session)
+        defer { store.finishExport(file) }
+        let alias = disk.directory.appendingPathComponent("isolated-copy")
+        let data = try Data(contentsOf: file.url)
+        try fm.linkItem(at: file.url, to: alias)
+        XCTAssertFalse(store.canHandoffExport(file, session: session))
+        XCTAssertFalse(store.hasRegisteredExports)
+        XCTAssertFalse(fm.fileExists(atPath: file.url.path))
+        XCTAssertEqual(try Data(contentsOf: alias), data)
+    }
+
+    func testOutOfRangeFiniteInstantsFailBeforeMigration() throws {
+        for t in [-1e100, 1e100] {
+            let date = Date(timeIntervalSinceReferenceDate: t)
+            XCTAssertThrowsError(try LegacyLogCodec.encode([LogEntry(createdAt: date, message: "Time")]))
+            XCTAssertThrowsError(try LegacyLogCodec.encode([LogEntry(timestamp: date, message: "Time")]))
+        }
+    }
+
+    func testEscapedKeysAndQuotedMessageRetainExactValues() throws {
+        let id = UUID()
+        let text = #"{"\u0076ersion":2,"entries":[{"id":"\#(id)","createdAt":-1.125,"time\u0073tamp":1.25,"message":"{\"id\":1} \\ \"quoted\" 🎯"}]}"#
+        let expected = LogEntry(id: id, createdAt: Date(timeIntervalSinceReferenceDate: -1.125),
+                                   timestamp: Date(timeIntervalSinceReferenceDate: 1.25),
+                                   message: #"{"id":1} \ "quoted" 🎯"#)
+        let entries = try LegacyLogCodec.decode(Data(text.utf8))
+        XCTAssertEqual(entries, [expected])
+        XCTAssertEqual(try LegacyLogCodec.decode(LegacyLogCodec.encode(entries)), [expected])
+    }
+
+    func testGraphemeAndExactUTF8Boundaries() throws {
+        let family = "👨‍👩‍👧‍👦"
+        let full = String(repeating: "a", count: 279) + family
+        XCTAssertEqual(try MessageRules.validate(full), full)
+        XCTAssertThrowsError(try MessageRules.validate(full+"x"))
+        let limit = "ed" + String(repeating: "\u{0300}", count: 2047)
+        XCTAssertEqual(limit.utf8.count, 4096)
+        XCTAssertEqual(try MessageRules.validate(limit), limit)
+        XCTAssertThrowsError(try MessageRules.validate(limit + "x"))
+        XCTAssertThrowsError(try MessageRules.validate("\r\n\u{2028}\t"))
+        XCTAssertEqual(try MessageRules.validate(" \nA\u{2028}B\n "), "A B")
+    }
+
+    func testSeededRoundTripsPreserveCorrectedInstantsTiesAndIDs() throws {
+        var seed: UInt64 = 0x267319
+        func random() -> UInt64 {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return seed
+        }
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        var previous = try disk.load()
+        for _ in 0..<24 {
+            var entries: [LogEntry] = []
+            for i in 0..<(1 + Int(random() % 35)) {
+                let id = try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", i)))
+                let original = Date(timeIntervalSinceReferenceDate: Double(random() % 2_000_000) / 8 - 100_000)
+                let event = Date(timeIntervalSinceReferenceDate: Double(random() % 8) / 4 - 1)
+                let message = ["αβ", "👩🏽‍🚀", "cafe\u{301}", "صحيفة", "Note {\"text\":2}"][Int(random() % 5)]
+                entries.append(LogEntry(id: id, createdAt: original, timestamp: event, message: message))
+            }
+            let ordered = entries.sorted { ($0.timestamp, $0.id.uuidString) < ($1.timestamp, $1.id.uuidString) }
+            try disk.save(Array(entries.reversed()), replacing: previous)
+            let actual = try disk.load()
+            XCTAssertEqual(actual, ordered)
+            XCTAssertEqual(actual.map { Data($0.message.utf8) }, ordered.map { Data($0.message.utf8) })
+            try assertCommitted(disk)
+            previous = actual
+        }
+    }
+
+    func testEnvelopeEveryTruncationAndSingleByteMutationRejected() throws {
+        let key = Data(repeating: 8, count: 32)
+        let payload = try LegacyLogCodec.encode([LogEntry(message: "Fixture")])
+        let bytes = try SecureLogCodec.seal(payload, key: key)
+        XCTAssertEqual(try SecureLogCodec.open(bytes, key: key), payload)
+        for i in bytes.indices {
+            XCTAssertThrowsError(try SecureLogCodec.open(Data(bytes.prefix(i)), key: key))
+            var damaged = bytes
+            damaged[i] ^= 1
+            XCTAssertThrowsError(try SecureLogCodec.open(damaged, key: key))
+        }
+        XCTAssertThrowsError(try SecureLogCodec.open(bytes + Data([0]), key: key))
+        XCTAssertThrowsError(try SecureLogCodec.open(bytes, key: Data(repeating: 2, count: 32)))
+    }
+
+    func testMalformedJournalFramesFailClosed() throws {
+        for tag in UInt8(0)...6 {
+            for length in [1, 2, 31, 32, 33, 34, 63, 64, 65, 66] {
+                let bytes = Data([tag]) + Data(repeating: 1, count: length - 1)
+                let valid = (tag == 1 && length == 1) || ([2, 4].contains(tag) && length == 33)
+                    || (tag == 3 && length == 65)
+                if valid {
+                    XCTAssertEqual(try LogInitialization(bytes: bytes).bytes, bytes)
+                } else {
+                    XCTAssertThrowsError(try LogInitialization(bytes: bytes))
+                }
+            }
+        }
+    }
+
+    func testBothMigrationsRecoverEveryInjectedBoundaryWithoutRecordChanges() throws {
+        for version in [1, 2] {
+            for fault in 0..<5 {
+                let secrets = MemoryLogSecrets()
+                var disk = temporaryDisk(secrets: secrets)
+                defer { try? FileManager.default.removeItem(at: disk.directory) }
+                try FileManager.default.createDirectory(at: disk.directory, withIntermediateDirectories: true)
+                let entry = LogEntry(createdAt: Date(timeIntervalSinceReferenceDate: 40.25),
+                                     timestamp: Date(timeIntervalSinceReferenceDate: version == 2 ? -5.5 : 40.25),
+                                     message: "Before migration")
+                var record: [String: Any] = ["id": entry.id.uuidString, "createdAt": 40.25, "message": entry.message]
+                if version == 2 { record["timestamp"] = -5.5 }
+                let source = try JSONSerialization.data(withJSONObject: ["version": version, "entries": [record]])
+                try source.write(to: disk.file)
+                let replace = disk.replaceFile
+                switch fault {
+                case 0: secrets.failInsert = .marker
+                case 1: secrets.failInsert = .key
+                case 2: disk.replaceFile = { _, _ in throw CocoaError(.fileWriteOutOfSpace) }
+                case 3: disk.replaceFile = { data, url in
+                    try replace(data, url)
+                    throw LogError.storageUnavailable
+                }
+                default: secrets.failFinalize = true
+                }
+                XCTAssertThrowsError(try disk.load())
+                let pending = try Data(contentsOf: disk.file)
+                if fault < 3 { XCTAssertEqual(pending, source) }
+                else { XCTAssertTrue(pending.starts(with: SecureLogCodec.header)) }
+                let key = secrets.items[.key]
+                disk.replaceFile = replace
+                secrets.failInsert = nil
+                secrets.failFinalize = false
+                XCTAssertEqual(try disk.load(), [entry])
+                let recovered = try Data(contentsOf: disk.file)
+                if fault >= 3 { XCTAssertEqual(recovered, pending) }
+                if let key { XCTAssertEqual(secrets.items[.key], key) }
+                XCTAssertEqual(try disk.load(), [entry])
+                XCTAssertEqual(try Data(contentsOf: disk.file), recovered)
+                try assertCommitted(disk)
+            }
+        }
+    }
+
+    @MainActor
+    func testSupersededExportRetiresAfterEditAndRetainsIndependentIdentity() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(makeDisk: { disk })
+        let session = store.sessionID
+        try store.add("Before", at: Date(timeIntervalSince1970: 123), session: session)
+        let entry = try XCTUnwrap(store.entries.first)
+        let file = try store.makeExport(selected: [entry.id], format: .json, session: session)
+        defer { store.finishExport(file) }
+        try store.edit(entry.id, message: "After\nedit 🎯", timestamp: Date(timeIntervalSince1970: 10), session: session)
+        let next = try store.makeExport(selected: [entry.id], format: .json, session: session)
+        defer { store.finishExport(next) }
+        XCTAssertFalse(store.canHandoffExport(file, session: session))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+        store.finishExport(file)
+        XCTAssertTrue(store.canHandoffExport(next, session: session))
+        let rows = try JSONDecoder().decode([[String: String]].self, from: Data(contentsOf: next.url))
+        XCTAssertEqual(rows, [["message": "After edit 🎯", "timestamp": "1970-01-01T00:00:10.000Z"]])
+        let saved = try XCTUnwrap(try disk.load().first)
+        XCTAssertEqual(saved.id, entry.id)
+        XCTAssertEqual(saved.createdAt, entry.createdAt)
+        XCTAssertEqual(saved.timestamp, Date(timeIntervalSince1970: 10))
+    }
+
+    @MainActor
+    func testReadDescriptorDetectsEqualLengthPathReplacement() async throws {
+        let file = try ExportFiles.make(entries: [LogEntry(message: "Source")], format: .text)
+        defer { file.cleanup() }
+        let data = try Data(contentsOf: file.url)
+        XCTAssertThrowsError(try PrivateFiles.read(file.url) { handle -> Data in
+            try data.write(to: file.url, options: .atomic)
+            return try handle.readToEnd() ?? Data()
+        })
+    }
+
+    @MainActor
+    func testProtectedDataChurnRejectsAllPreviousSessions() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        var available = true
+        let store = LogStore(dataAvailable: { available }, makeDisk: { disk })
+        try store.add("Stable", session: store.sessionID)
+        let original = try XCTUnwrap(store.entries.first)
+        let previous = try Data(contentsOf: disk.file)
+        for i in 0..<12 {
+            let old = store.sessionID
+            let file = try store.makeExport(selected: [original.id], format: .json, session: old)
+            if i % 2 == 0 {
+                available = false
+                store.reconcileProtectedData()
+                XCTAssertTrue(store.entries.isEmpty)
+                available = true
+            }
+            store.reconcileProtectedData(confirmedUnlock: true)
+            XCTAssertNotEqual(old, store.sessionID)
+            XCTAssertFalse(store.canHandoffExport(file, session: old))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+            XCTAssertThrowsError(try store.edit(original.id, message: "Obsolete", session: old))
+            XCTAssertThrowsError(try store.delete(original.id, session: old))
+            XCTAssertThrowsError(try store.add("Obsolete", session: old))
+            XCTAssertEqual(store.entries, [original])
+            XCTAssertEqual(try Data(contentsOf: disk.file), previous)
+        }
+    }
+
+    func testCanonicalEquivalentBytesStillRejectStaleWriter() throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        _ = try disk.load()
+        let first = LogEntry(message: "café")
+        var newer = first
+        newer.message = "cafe\u{301}"
+        XCTAssertEqual(first, newer)
+        XCTAssertFalse(first.message.utf8.elementsEqual(newer.message.utf8))
+        try disk.save([first], replacing: [])
+        try disk.save([newer], replacing: [first])
+        let exact = try Data(contentsOf: disk.file)
+        XCTAssertThrowsError(try disk.save([], replacing: [first]))
+        XCTAssertEqual(try Data(contentsOf: disk.file), exact)
+        let recovered = try XCTUnwrap(try disk.load().first)
+        XCTAssertTrue(recovered.message.utf8.elementsEqual(newer.message.utf8))
+    }
+
+    func testRepeatedDayGroupingMatchesIndividualCalendarResults() throws {
+        for id in ["UTC", "America/Chicago", "Pacific/Apia", "Asia/Kathmandu", "Australia/Lord_Howe"] {
+            let zone = try XCTUnwrap(TimeZone(identifier: id))
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            let rows = [1_325_160_000, 1_710_028_800, 1_730_592_000].flatMap { epoch in
+                (-110...110).map { step in
+                    LogEntry(createdAt: Date(timeIntervalSince1970: Double(epoch + step * 1800)),
+                             message: "Synthetic \(step)")
+                }
+            }
+            let groups = TimelineDay.newestFirst(rows, calendar: calendar, timeZone: zone)
+            XCTAssertEqual(groups.flatMap(\.entries), Array(LogEntry.chronological(rows).reversed()))
+            XCTAssertEqual(Set(groups.map(\.day)).count, groups.count)
+            for group in groups {
+                XCTAssertTrue(group.entries.allSatisfy { calendar.startOfDay(for: $0.timestamp) == group.day })
+            }
+        }
+    }
+
+    @MainActor
+    func testStoreRejectsExternallyRecommittedIdenticalHistory() async throws {
+        // An independent writer can commit a new revision with identical values.
+        // A sheet opened on the old revision cannot write through it.
+        for exporting in [false, true] {
+            let disk = temporaryDisk()
+            defer { try? FileManager.default.removeItem(at: disk.directory) }
+            let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
+            let session = store.sessionID
+            try store.add("Synthetic revision", session: session)
+            let existing = store.entries
+            let id = try XCTUnwrap(existing.first?.id)
+            let first = try Data(contentsOf: disk.file)
+            try disk.save(existing, replacing: existing)
+            let reissued = try Data(contentsOf: disk.file)
+            XCTAssertNotEqual(first, reissued)
+            if exporting {
+                XCTAssertThrowsError(try store.makeExport(selected: [id], format: .text, session: session))
+            } else {
+                XCTAssertThrowsError(try store.delete(id, session: session))
+            }
+            XCTAssertTrue(store.loadFailed)
+            XCTAssertNotEqual(store.sessionID, session)
+            XCTAssertFalse(store.hasRegisteredExports)
+            XCTAssertEqual(try Data(contentsOf: disk.file), reissued)
+            store.reload()
+            XCTAssertEqual(store.entries, existing)
+            try assertCommitted(disk)
+        }
+    }
+
+    @MainActor
+    func testStoreReauthenticatesSameFileAfterKeyChange() async throws {
+        for action in 0...2 {
+            let secrets = MemoryLogSecrets()
+            let disk = temporaryDisk(secrets: secrets)
+            defer { try? FileManager.default.removeItem(at: disk.directory) }
+            let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
+            let session = store.sessionID
+            try store.add("Fictional", session: session)
+            let id = try XCTUnwrap(store.entries.first?.id)
+            let cached = try store.makeExport(selected: [id], format: .json, session: session)
+            let original = try Data(contentsOf: disk.file)
+            var bytes = try XCTUnwrap(secrets.items[.key])
+            bytes[0] ^= 1
+            secrets.items[.key] = bytes
+            switch action {
+            case 0: XCTAssertThrowsError(try store.edit(id, message: "Denied", session: session))
+            case 1: XCTAssertThrowsError(try store.makeExport(selected: [id], format: .text, session: session))
+            default: XCTAssertFalse(store.canHandoffExport(cached, session: session))
+            }
+            XCTAssertTrue(store.loadFailed)
+            XCTAssertNotEqual(store.sessionID, session)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: cached.url.path))
+            XCTAssertEqual(try Data(contentsOf: disk.file), original)
+            try assertCommitted(disk)
+        }
+    }
+
+    @MainActor
+    func testWireEquivalenceAcrossReorderedUnicodeEditsAndDeletes() async throws {
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
+        let session = store.sessionID
+        let epoch = Date(timeIntervalSinceReferenceDate: 12_345.125)
+        let values = ["literal },{ [ ] \\ \" / 🎯", "Cafe\u{301}", "Café", "中文 🪴", "Same", "Same"]
+        for (i, message) in values.enumerated() {
+            try store.add(message, at: epoch.addingTimeInterval(Double(i / 2)), session: session)
+        }
+        let ids = store.entries.map(\.id)
+        let key = try XCTUnwrap(disk.secrets.read(.key))
+        let decomposedID = try XCTUnwrap(store.entries.first { $0.message.utf8.elementsEqual(values[1].utf8) }?.id)
+        try store.edit(decomposedID, message: values[2], session: session)
+        let edited = try XCTUnwrap(disk.load().first { $0.id == decomposedID })
+        XCTAssertTrue(edited.message.utf8.elementsEqual(values[2].utf8))
+        for (i, id) in ids.reversed().enumerated() {
+            try store.edit(id, message: values[i], timestamp: epoch.addingTimeInterval(-Double(i)), session: session)
+            let bytes = try Data(contentsOf: disk.file)
+            XCTAssertEqual(try SecureLogCodec.open(bytes, key: key), try LegacyLogCodec.encode(store.entries))
+            XCTAssertEqual(try disk.load(), store.entries)
+            try assertCommitted(disk)
+        }
+        for id in ids {
+            try store.delete(id, session: session)
+            let bytes = try Data(contentsOf: disk.file)
+            XCTAssertEqual(try SecureLogCodec.open(bytes, key: key), try LegacyLogCodec.encode(store.entries))
+        }
+        XCTAssertTrue(try disk.load().isEmpty)
+    }
+
+    @MainActor
+    func testUnorderedAuthenticatedHistoryCanBeEditedAndReopened() async throws {
+        let secrets = MemoryLogSecrets()
+        let disk = temporaryDisk(secrets: secrets)
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        _ = try disk.load()
+        let early = LogEntry(createdAt: Date(timeIntervalSince1970: 100), message: "Early")
+        let late = LogEntry(createdAt: Date(timeIntervalSince1970: 200), message: "Late")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+        let body = try encoder.encode([late, early])
+        let wire = Data("{\"version\":2,\"entries\":".utf8) + body + Data("}".utf8)
+        let key = try XCTUnwrap(secrets.items[.key])
+        let sealed = try SecureLogCodec.seal(wire, key: key)
+        try sealed.write(to: disk.file)
+        secrets.items[.marker] = LogInitialization.committed(SecureLogCodec.digest(sealed)).bytes
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
+        XCTAssertEqual(store.entries, [early, late])
+        try store.edit(early.id, message: "Adjusted", session: store.sessionID)
+        XCTAssertEqual(try disk.load(), store.entries)
+        XCTAssertEqual(store.entries.last, late)
+        XCTAssertEqual(store.entries.first?.id, early.id)
+        XCTAssertEqual(store.entries.first?.message, "Adjusted")
+        try assertCommitted(disk)
+    }
+
+    @MainActor
+    func testKeyChangeDuringReplacementCannotPublishAnUnreadableCommit() async throws {
+        let secrets = MemoryLogSecrets()
+        var disk = temporaryDisk(secrets: secrets)
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let write = disk.replaceFile
+        _ = try disk.load()
+        let realKey = try XCTUnwrap(secrets.items[.key])
+        var other = realKey
+        other[0] ^= 1
+        disk.replaceFile = { data, url in
+            try write(data, url)
+            secrets.items[.key] = other
+        }
+        let store = LogStore(dataAvailable: { true }, makeDisk: { disk })
+        let session = store.sessionID
+        XCTAssertThrowsError(try store.add("Synthetic interruption", session: session)) { error in
+            guard case LogError.commitUncertain = error else { return XCTFail("Expected uncertainty") }
+        }
+        XCTAssertTrue(store.loadFailed)
+        XCTAssertTrue(store.entries.isEmpty)
+        XCTAssertNotEqual(store.sessionID, session)
+        XCTAssertThrowsError(try disk.load())
+        secrets.items[.key] = realKey
+        store.reload()
+        XCTAssertEqual(store.entries.map(\.message), ["Synthetic interruption"])
+        try assertCommitted(disk)
+    }
+
+    func testMigrationDetectsDifferentAuthenticatedReplacementBytes() throws {
+        let secrets = MemoryLogSecrets()
+        var disk = temporaryDisk(secrets: secrets)
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        let original = [LogEntry(message: "Synthetic migration")]
+        try FileManager.default.createDirectory(at: disk.directory, withIntermediateDirectories: true)
+        try LegacyLogCodec.encode(original).write(to: disk.file)
+        let write = disk.replaceFile
+        disk.replaceFile = { data, url in
+            let key = try XCTUnwrap(secrets.items[.key])
+            let same = try SecureLogCodec.open(data, key: key)
+            let resealed = try SecureLogCodec.seal(same, key: key)
+            XCTAssertNotEqual(resealed, data)
+            try write(resealed, url)
+        }
+        XCTAssertThrowsError(try disk.load()) { issue in
+            guard case LogError.commitUncertain = issue else { return XCTFail("Expected uncertainty") }
+        }
+        // A fresh open can use the journal's exact pending payload digest.
+        let installed = try Data(contentsOf: disk.file)
+        disk.replaceFile = write
+        XCTAssertEqual(try disk.load(), original)
+        XCTAssertEqual(try Data(contentsOf: disk.file), installed)
+        try assertCommitted(disk)
+    }
+
+    func testWriteReadbackChecksLateBytesAcrossMultipleChunks() throws {
+        var disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        _ = try disk.load()
+        let text = String(repeating: "🪴", count: 275)
+        let rows = (0..<960).map { LogEntry(createdAt: Date(timeIntervalSinceReferenceDate: Double($0)), message: text) }
+        try disk.save(rows, replacing: [])
+        let before = try Data(contentsOf: disk.file)
+        XCTAssertGreaterThan(before.count, 1_048_576)
+        let write = disk.replaceFile
+        disk.replaceFile = { data, url in
+            var damaged = data
+            damaged[damaged.count - 2] ^= 1
+            try write(damaged, url)
+        }
+        XCTAssertThrowsError(try disk.save(rows + [LogEntry(message: "Append")], replacing: rows)) { issue in
+            guard case LogError.commitUncertain = issue else { return XCTFail("Missed late change") }
+        }
+        XCTAssertThrowsError(try disk.load())
+        try before.write(to: disk.file, options: .atomic)
+        XCTAssertEqual(try disk.load(), rows)
+        try assertCommitted(disk)
+    }
+
+    @MainActor
+    func testExportUsesProlepticUTCDatesAndFourDigitBoundaryYears() async throws {
+        let first = Date(timeIntervalSinceReferenceDate: -63_113_904_000)
+        let last = Date(timeIntervalSinceReferenceDate: Double(252_423_993_600).nextDown)
+        let rows = [LogEntry(createdAt: last, message: "Late"), LogEntry(createdAt: first, message: "Early")]
+        let early = "0001-01-01T00:00:00.000Z"
+        let late = "9999-12-31T23:59:59.999Z"
+        XCTAssertTrue(Timestamp.isRepresentable(first) && Timestamp.isRepresentable(last))
+        XCTAssertEqual(Timestamp.export(first), early)
+        XCTAssertEqual(Timestamp.export(last), late)
+        for format in [ExportFormat.markdown, .json, .text] {
+            let text = String(decoding: try Exporter.data(for: rows, format: format), as: UTF8.self)
+            XCTAssertTrue(text.contains(early) && text.contains(late))
+        }
+        XCTAssertEqual(try LegacyLogCodec.decode(LegacyLogCodec.encode(rows)), rows.reversed().map { $0 })
+    }
+
+    func testMidnightRollbackKeepsDistinctRunsInEventOrder() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/St_Johns"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let times = ["03:35:00", "03:00:00", "02:30:30", "02:29:52"]
+        let rows = try times.map { time in
+            LogEntry(createdAt: try XCTUnwrap(ISO8601DateFormatter().date(from: "2009-11-01T" + time + "Z")),
+                     message: "Synthetic")
+        }
+        XCTAssertEqual(rows.map { calendar.component(.day, from: $0.timestamp) }, [1, 31, 1, 31])
+        for entries in [rows, Array(rows[1...2])] {
+            let groups = TimelineDay.newestFirst(entries.reversed(), calendar: calendar, timeZone: zone)
+            XCTAssertEqual(groups.flatMap(\.entries), entries)
+            XCTAssertEqual(groups.map(\.day), entries.map { calendar.startOfDay(for: $0.timestamp) })
+            XCTAssertEqual(Set(groups.map(\.id)).count, entries.count)
+            XCTAssertEqual(LogEntry.chronological(entries), Array(entries.reversed()))
+        }
+    }
+
+    // File-backed synthetic slots allow separate disk instances in a worker
+    // test. No contact with an installed app or the user's Keychain.
+    private struct WorkerSlots: LogSecrets, Sendable {
+        let folder: URL
+        var entered: DispatchSemaphore?
+        var resume: DispatchSemaphore?
+        var pauseInitialMarker = false
+
+        func read(_ item: LogSecret) throws -> Data? {
+            let file = folder.appendingPathComponent(item.rawValue)
+            guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+            return try Data(contentsOf: file)
+        }
+        func insert(_ data: Data, for item: LogSecret) throws {
+            guard try read(item) == nil else { throw LogError.inconsistentStore }
+            try data.write(to: folder.appendingPathComponent(item.rawValue), options: [.atomic, .completeFileProtection])
+            if item == .marker, pauseInitialMarker, let entered, let resume {
+                entered.signal()
+                guard resume.wait(timeout: .now() + 8) == .success else { throw LogError.commitUncertain }
+            }
+        }
+        func replaceMarker(_ next: LogInitialization, replacing previous: LogInitialization) throws {
+            guard try read(.marker) == previous.bytes else { throw LogError.inconsistentStore }
+            try next.bytes.write(to: folder.appendingPathComponent(LogSecret.marker.rawValue),
+                                 options: [.atomic, .completeFileProtection])
+            if case .writing = next, let entered, let resume {
+                entered.signal()
+                guard resume.wait(timeout: .now() + 8) == .success else { throw LogError.commitUncertain }
+            }
+        }
+        func disk() -> LogDisk {
+            LogDisk(directory: folder, excludeFromBackup: false, secrets: self)
+        }
+    }
+
+    @MainActor
+    private func waitForWorker(_ ready: () -> Bool) async throws {
+        for _ in 0..<3000 {
+            if ready() { return }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        throw LogError.unavailable
+    }
+
+    @MainActor
+    private func change(_ action: LogChange, store: LogStore) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            store.submit(action, session: store.sessionID) { result in continuation.resume(with: result) }
+        }
+    }
+
+    @MainActor
+    func testWorkerRejectsSupersededEditAndDeleteWithinSession() async throws {
+        let slots = WorkerSlots(folder: temporaryDisk().directory)
+        defer { try? FileManager.default.removeItem(at: slots.folder) }
+        let store = LogStore(dataAvailable: { true }, workerDisk: { slots.disk() })
+        try await waitForWorker { !store.isLoading }
+        XCTAssertFalse(store.loadFailed)
+        let session = store.sessionID
+        try await change(.add("Original", Date(timeIntervalSinceReferenceDate: 10)), store: store)
+        let captured = try XCTUnwrap(store.entries.first)
+        let corrected = Date(timeIntervalSinceReferenceDate: 20)
+        try await change(.edit(captured.id, captured.message, corrected, expected: captured), store: store)
+        let persisted = try Data(contentsOf: slots.disk().file)
+        let stale = [LogChange.edit(captured.id, "Outdated", nil, expected: captured),
+                     .delete(captured.id, expected: captured)]
+        for attempt in stale {
+            do {
+                try await change(attempt, store: store)
+                XCTFail("Superseded row accepted")
+            } catch LogError.staleEntry {}
+            XCTAssertEqual(store.sessionID, session)
+            XCTAssertEqual(try Data(contentsOf: slots.disk().file), persisted)
+        }
+        let latest = try XCTUnwrap(store.entries.first)
+        try await change(.edit(latest.id, "Updated", nil, expected: latest), store: store)
+        XCTAssertEqual(try slots.disk().load().first?.timestamp, corrected)
+        XCTAssertEqual(store.entries.first?.createdAt, captured.createdAt)
+        try await change(.delete(latest.id, expected: store.entries.first), store: store)
+        XCTAssertTrue(try slots.disk().load().isEmpty)
+    }
+
+    @MainActor
+    private func checkInitialJournalCancellation(migrating: Bool) async throws {
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let slots = WorkerSlots(folder: temporaryDisk().directory, entered: entered,
+                                resume: resume, pauseInitialMarker: true)
+        defer { resume.signal(); try? FileManager.default.removeItem(at: slots.folder) }
+        let rows = migrating ? [LogEntry(createdAt: Date(timeIntervalSinceReferenceDate: 12),
+                                         message: "Synthetic")] : []
+        let payload = try LegacyLogCodec.encode(rows)
+        if migrating {
+            try FileManager.default.createDirectory(at: slots.folder, withIntermediateDirectories: true)
+            try payload.write(to: slots.disk().file, options: [.atomic, .completeFileProtection])
+        }
+        // Same cancellation signal as the will-lock handler. Join the
+        // worker before inspecting the pending transaction or reopening.
+        let opening = Task.detached { try slots.disk().load() }
+        try await waitForWorker { entered.wait(timeout: .now()) == .success }
+        opening.cancel()
+        resume.signal()
+        do {
+            _ = try await opening.value
+            XCTFail("Cancelled initial journal completed")
+        } catch is CancellationError {}
+        let digest = SecureLogCodec.digest(payload)
+        let pending: LogInitialization = migrating ? .legacy(digest, digest) : .fresh(digest)
+        XCTAssertEqual(try slots.read(.marker), pending.bytes)
+        XCTAssertNil(try slots.read(.key))
+        if migrating {
+            XCTAssertEqual(try Data(contentsOf: slots.disk().file), payload)
+        } else {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: slots.disk().file.path))
+        }
+        XCTAssertEqual(try slots.disk().load(), rows)
+        try assertCommitted(slots.disk())
+        XCTAssertEqual(try slots.disk().load(), rows)
+    }
+
+    @MainActor
+    func testWorkerLockDuringJournalCancelsBeforeReplacement() async throws {
+        try await checkInitialJournalCancellation(migrating: false)
+        try await checkInitialJournalCancellation(migrating: true)
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let slots = WorkerSlots(folder: temporaryDisk().directory, entered: entered, resume: resume)
+        defer { resume.signal(); try? FileManager.default.removeItem(at: slots.folder) }
+        let store = LogStore(dataAvailable: { true }, workerDisk: { slots.disk() })
+        try await waitForWorker { !store.isLoading }
+        let original = try Data(contentsOf: slots.disk().file)
+        let session = store.sessionID
+        var completion: Result<Void, Error>?
+        store.submit(.add("Interrupted", Date()), session: session) { completion = $0 }
+        XCTAssertTrue(store.isSaving)
+        try await waitForWorker { entered.wait(timeout: .now()) == .success }
+        var duplicate: Result<Void, Error>?
+        store.submit(.add("Duplicate", Date()), session: session) { duplicate = $0 }
+        let rejected = try XCTUnwrap(duplicate)
+        XCTAssertThrowsError(try rejected.get())
+        XCTAssertEqual(try Data(contentsOf: slots.disk().file), original)
+        store.protectedDataWillBecomeUnavailable()
+        XCTAssertTrue(store.protectedDataLocked)
+        XCTAssertFalse(store.isSaving)
+        XCTAssertNotEqual(store.sessionID, session)
+        resume.signal()
+        store.reconcileProtectedData(confirmedUnlock: true)
+        try await waitForWorker { completion != nil && !store.isLoading }
+        let result = try XCTUnwrap(completion)
+        XCTAssertThrowsError(try result.get())
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertTrue(store.entries.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: slots.disk().file), original)
+        try assertCommitted(slots.disk())
+    }
+
+    @MainActor
+    func testWorkerReloadProtectsNewSessionFromLateCompletion() async throws {
+        let slots = WorkerSlots(folder: temporaryDisk().directory)
+        defer { try? FileManager.default.removeItem(at: slots.folder) }
+        let store = LogStore(dataAvailable: { true }, workerDisk: { slots.disk() })
+        let first = store.sessionID
+        XCTAssertTrue(store.isLoading)
+        store.protectedDataWillBecomeUnavailable()
+        store.reconcileProtectedData(confirmedUnlock: true)
+        try await waitForWorker { !store.isLoading }
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertNotEqual(first, store.sessionID)
+        try await change(.add("Current", Date()), store: store)
+        XCTAssertEqual(try slots.disk().load(), store.entries)
+        XCTAssertEqual(store.entries.map(\.message), ["Current"])
+    }
+
+    @MainActor
+    func testNativeReopenTimelineAndWriteMetrics() async throws {
+        // Separate simulator metrics from Linux adapter timings. The fixture
+        // uses platform file I/O and CryptoKit with isolated memory secrets.
+        let disk = temporaryDisk()
+        defer { try? FileManager.default.removeItem(at: disk.directory) }
+        _ = try disk.load()
+        let original = (0..<1_000).map { i in
+            LogEntry(createdAt: Date(timeIntervalSinceReferenceDate: Double(i * 600)),
+                     message: "Synthetic \(i) 🎯")
+        }
+        try disk.save(original, replacing: [])
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        let calendar = Calendar(identifier: .gregorian)
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+        measure(metrics: [XCTClockMetric(), XCTMemoryMetric()], options: options) {
+            do {
+                let entries = try disk.load()
+                XCTAssertEqual(entries, original)
+                let groups = TimelineDay.newestFirst(entries, calendar: calendar, timeZone: zone)
+                XCTAssertEqual(groups.flatMap(\.entries), Array(original.reversed()))
+                try disk.save(entries, replacing: entries)
+            } catch {
+                XCTFail("Authenticated workload did not complete")
+            }
+        }
+        XCTAssertEqual(try disk.load(), original)
+        try assertCommitted(disk)
+        try checkNoninteractiveSecrets()
+        try collectHistoryMetrics()
+    }
+
+    // Read only disposable simulator items. Confirm both attributes and
+    // failure on a valid Keychain item with the wrong protection class.
+    private func checkNoninteractiveSecrets() throws {
+        let secrets = KeychainLogSecrets(service: "org.example.MomentLine.tests." + UUID().uuidString)
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: secrets.service, kSecAttrAccount as String: LogSecret.key.rawValue,
+            kSecAttrSynchronizable as String: false]
+        let bytes = Data(repeating: 3, count: 32)
+        try secrets.insert(bytes, for: .key)
+        defer { XCTAssertEqual(SecItemDelete(query as CFDictionary), errSecSuccess) }
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        var request = query
+        request[kSecReturnAttributes as String] = true
+        request[kSecUseAuthenticationContext as String] = context
+        var result: CFTypeRef?
+        XCTAssertEqual(SecItemCopyMatching(request as CFDictionary, &result), errSecSuccess)
+        let attributes = try XCTUnwrap(result as? [String: Any])
+        XCTAssertEqual(attributes[kSecAttrService as String] as? String, secrets.service)
+        XCTAssertEqual(attributes[kSecAttrAccount as String] as? String, LogSecret.key.rawValue)
+        XCTAssertEqual(attributes[kSecAttrAccessible as String] as? String,
+                       kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+        XCTAssertFalse(attributes[kSecAttrSynchronizable as String] as? Bool ?? false)
+        XCTAssertEqual(try secrets.read(.key), bytes)
+        let wrong = [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        XCTAssertEqual(SecItemUpdate(query as CFDictionary, wrong as CFDictionary), errSecSuccess)
+        XCTAssertThrowsError(try secrets.read(.key)) { error in
+            guard case LogError.invalidKey = error else { return XCTFail("Wrong rejection") }
+        }
+    }
+
+    @MainActor
+    private func collectHistoryMetrics() throws {
+        // Darwin reports ru_maxrss in bytes. This is the process high-water
+        // mark, including earlier tests, not an allocation delta for one call.
+        func peakBytes() throws -> Int64 {
+            var usage = rusage()
+            guard getrusage(RUSAGE_SELF, &usage) == 0, usage.ru_maxrss > 0 else {
+                throw LogError.unavailable
+            }
+            return Int64(usage.ru_maxrss)
+        }
+        var peaks = ["baseline": try peakBytes()]
+        var samples: [String: [String: Double]] = [:]
+        for count in [1_000, 10_000, 20_000] {
+            let disk = temporaryDisk()
+            defer { try? FileManager.default.removeItem(at: disk.directory) }
+            XCTAssertEqual(try disk.load(), [])
+            let rows = (0..<count).map { i in
+                LogEntry(createdAt: Date(timeIntervalSince1970: Double(1_710_000_000 + (i / 2) * 121)),
+                         message: "Synthetic \(i) " + String(repeating: "café 🎯 ", count: 6) + "end")
+            }
+            let original = LogEntry.chronological(rows)
+            try disk.save(original, replacing: [])
+            var times: [String: Double] = [:]
+            func timed<T>(_ name: String, _ body: () throws -> T) rethrows -> T {
+                XCTAssertTrue(Thread.isMainThread)
+                let start = ProcessInfo.processInfo.systemUptime
+                let result = try body()
+                let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
+                XCTAssertGreaterThan(elapsed, 0)
+                times[name] = elapsed
+                return result
+            }
+            let store = timed("reopen") { LogStore(dataAvailable: { true }, makeDisk: { disk }) }
+            XCTAssertEqual(store.entries, original)
+            let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+            let groups = timed("calendar") {
+                TimelineDay.newestFirst(store.entries, calendar: Calendar(identifier: .gregorian), timeZone: zone)
+            }
+            XCTAssertEqual(groups.flatMap(\.entries), Array(original.reversed()))
+            let session = store.sessionID
+            try timed("saveOne") {
+                try store.add("One more", at: Date(timeIntervalSince1970: 1_800_000_000), session: session)
+            }
+            let added = try XCTUnwrap(store.entries.last)
+            XCTAssertEqual(added.message, "One more")
+            try timed("editOne") {
+                try store.edit(added.id, message: "Adjusted", timestamp: Date(timeIntervalSince1970: 0),
+                               session: session)
+            }
+            XCTAssertEqual(store.entries.first?.id, added.id)
+            try timed("deleteOne") { try store.delete(added.id, session: session) }
+            XCTAssertEqual(store.entries, original)
+            XCTAssertEqual(try disk.load(), original)
+            try assertCommitted(disk)
+            let selected = Set(original.prefix(10).map(\.id))
+            let file = try timed("selected10") {
+                try store.makeExport(selected: selected, format: .json, session: session)
+            }
+            let accepted = timed("handoff10") { store.canHandoffExport(file, session: session) }
+            store.finishExport(file)
+            XCTAssertTrue(accepted)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+            samples[String(count)] = times
+            peaks[String(count)] = try peakBytes()
+        }
+        let attachment = XCTAttachment(data: try JSONEncoder().encode(samples), uniformTypeIdentifier: "public.json")
+        attachment.name = "TimeTraceHistoryMilliseconds"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        let memory = XCTAttachment(data: try JSONEncoder().encode(peaks), uniformTypeIdentifier: "public.json")
+        memory.name = "TimeTraceHistoryPeakRSSBytes"
+        memory.lifetime = .keepAlways
+        add(memory)
     }
 
 }

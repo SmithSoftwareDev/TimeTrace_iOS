@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Regression cases for the portable validation contract. All data is synthetic."""
+import hashlib
 import shutil
 import sys
 import tempfile
@@ -18,6 +19,43 @@ class InventoryTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.sources = Path(temporary.name) / "Tests"
         shutil.copytree(ROOT / "Tests", self.sources)
+
+    def test_raw_strings_do_not_hide_following_methods(self):
+        from ci_gate import discover_tests
+        with tempfile.TemporaryDirectory() as temporary:
+            p = Path(temporary)
+            (p / "One.swift").write_text(
+                'final class One: XCTestCase {\n'
+                '    let literal = #"{"a":"\\\"hi\\\"","b":"func testFalse()"}"#\n'
+                '    func testFirst() {}\n'
+                '    let other = ##"""\\n func testGhost() {} \\n"""##\n'
+                '    /* outer /* nested */ func testHidden() {} */\n'
+                '    let text = "value \\(call("func testPhantom()"))"\n'
+                '    func testSecond() {}\n}\n')
+            self.assertEqual(discover_tests(p), {"TimeTraceTests/One/testFirst",
+                                                 "TimeTraceTests/One/testSecond"})
+
+    def test_unclosed_literals_or_nested_comments_block_validation(self):
+        from ci_gate import declarations
+        for text in ['let x = #"unfinished"', '/* /* closed */', 'let y = "a \\(f()']:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                declarations(text)
+
+    def test_reviewed_unit_manifest_matches_discovery(self):
+        from test_validation_script import CURRENT
+        # Preserve every pre-optimization identity independently of discovery.
+        original = ("\n".join(sorted(CURRENT[:87])) + "\n").encode()
+        self.assertEqual(hashlib.sha256(original).hexdigest(),
+                         "7831d6ec8a0ba08f6526791e71852631d97ad9bab19fbaa9215c7995a5d76a05")
+        optimized = ("\n".join(sorted(CURRENT[:91])) + "\n").encode()
+        self.assertEqual(hashlib.sha256(optimized).hexdigest(),
+                         "edc488a76b9e897d00c0884e2e2cee08c2acd054eadbed310ecf6eb5f17d58ca")
+        previous = ("\n".join(sorted(CURRENT[:95])) + "\n").encode()
+        self.assertEqual(hashlib.sha256(previous).hexdigest(),
+                         "4ccf3d70b32a0af74cd0902240012339d4f6745739ab6ea075c4d8248e7a2b46")
+        self.assertEqual(len(CURRENT), 99)
+        self.assertEqual(len(set(CURRENT)), len(CURRENT))
+        self.assertEqual(expected_tests(ROOT / "Tests"), set(CURRENT))
 
     def test_nested_export_suite_preserves_all_original_cases(self):
         subfolder = self.sources / "nested" / "exports"
@@ -107,6 +145,20 @@ class ResultTests(unittest.TestCase):
         self.item["nodeIdentifierURL"] = url
         self.item["name"] = "testAnother()"
         self.assert_rejected()
+
+    def test_test_urls_require_exact_xcode_origin_and_project(self):
+        suffix = self.item["nodeIdentifier"]
+        correct = "test://com.apple.xcode/TimeTrace/TimeTraceTests/" + suffix
+        self.item["nodeIdentifierURL"] = correct
+        self.assertEqual(verify_results(self.result, set(BASELINE)), 21)
+        for url in (correct.replace("com.apple.xcode", "foreign.invalid"),
+                    correct.replace("/TimeTrace/", "/OtherProject/"),
+                    correct.replace("/TimeTrace/", "/nested/TimeTrace/"),
+                    correct + "?fake=1", correct + "#fake",
+                    correct.replace("com.apple.xcode", "x@com.apple.xcode")):
+            with self.subTest(url=url):
+                self.item["nodeIdentifierURL"] = url
+                self.assert_rejected()
 
     def test_unexpected_children_and_missing_identifiers_rejected(self):
         self.suite["children"].append(None)

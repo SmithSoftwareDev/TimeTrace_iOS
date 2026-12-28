@@ -9,6 +9,8 @@ struct ExportView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.verticalSizeClass) private var heightClass
+    @Environment(\.dynamicTypeSize) private var textSize
     @State private var selection = ExportSelection()
     @State private var format: ExportFormat = .markdown
     @State private var share: ShareFile?
@@ -27,12 +29,18 @@ struct ExportView: View {
     }
 
     private var canInteract: Bool {
-        scenePhase == .active && store.sessionID == session &&
+        scenePhase == .active && !store.isSaving && !store.isLoading && store.sessionID == session &&
             !store.protectedDataLocked && !store.loadFailed
     }
 
     private var background: Color {
         colorScheme == .dark ? .black : Color(uiColor: .systemBackground)
+    }
+
+    // A pinned footer can occupy the entire landscape or accessibility
+    // viewport. Keep both the warning and action reachable by scrolling.
+    private var scrollActions: Bool {
+        heightClass == .compact || textSize.isAccessibilitySize
     }
 
     var body: some View {
@@ -47,12 +55,14 @@ struct ExportView: View {
                             Text(option.title).tag(option)
                         }
                     }
+                    .accessibilityIdentifier("export.format")
                 }
                 Section {
                     Button(allSelected ? "Deselect all" : "Select all") {
                         guard canInteract else { return }
                         selection.toggleAll(in: entries)
                     }
+                    .accessibilityIdentifier("export.all")
                     .disabled(!canInteract || visibleEntries.isEmpty || activeFile != nil)
                     ForEach(Array(visibleEntries.reversed())) { entry in
                         Button {
@@ -70,12 +80,14 @@ struct ExportView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("export.row")
                         .accessibilityAddTraits(selected.contains(entry.id) ? .isSelected : [])
                         .disabled(!canInteract || activeFile != nil)
                     }
                 } header: {
                     Text("Entries (\(selected.count) selected)")
                 }
+                if scrollActions { Section { shareActions(empty: selected.isEmpty) } }
                 if let error {
                     Section {
                         Text(error).foregroundStyle(.red)
@@ -90,33 +102,18 @@ struct ExportView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
+                        .accessibilityIdentifier("export.done")
                         .disabled(activeFile != nil)
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 8) {
-                    Text("Exported files are not encrypted. Anyone with a copy can read and keep them.")
-                        .font(.footnote)
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text("Selected messages and UTC timestamps, oldest first.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button(action: prepareShare) {
-                        Label("Share readable file", systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canInteract || selected.isEmpty || activeFile != nil)
-                }
-                .padding()
-                .background(.bar)
+                if !scrollActions { shareActions(empty: selected.isEmpty) }
             }
             .sheet(item: $share, onDismiss: finishShare) { file in
                 ShareSheet(url: file.url, authorize: {
                     scenePhase == .active && UIApplication.shared.applicationState == .active &&
-                        store.canHandoffExport(file, session: session)
+                        store.canHandoffExport(file, session: session) &&
+                        UIApplication.shared.applicationState == .active && scenePhase == .active
                 }) { message in
                     // The controller may complete after lock or dismissal.
                     // Cleanup only this file; never change a later sheet.
@@ -143,6 +140,29 @@ struct ExportView: View {
         .onDisappear {
             if share == nil || store.sessionID != session { finishShare() }
         }
+    }
+
+    private func shareActions(empty: Bool) -> some View {
+        VStack(spacing: 8) {
+            Text("Exported files are not encrypted. Anyone with a copy can read and keep them.")
+                .accessibilityIdentifier("export.warning")
+                .font(.footnote)
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text("Selected messages and UTC timestamps, oldest first.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: prepareShare) {
+                Label("Share readable file", systemImage: "square.and.arrow.up")
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("export.share")
+            .disabled(!canInteract || empty || activeFile != nil)
+        }
+        .padding()
+        .background(.bar)
     }
 
     private func prepareShare() {

@@ -56,17 +56,27 @@ enum SceneWindowShield {
     }
 }
 
+/// Ownership is confined to the coordinator. The last reference may disappear
+/// on any executor, where NotificationCenter can safely remove its tokens.
+private final class NotificationRegistrations {
+    let center: NotificationCenter
+    private var tokens: [NSObjectProtocol] = []
+
+    init(_ center: NotificationCenter) { self.center = center }
+    func append(_ token: NSObjectProtocol) { tokens.append(token) }
+    deinit { for token in tokens { center.removeObserver(token) } }
+}
+
 /// Notifications are delivered on the main queue, and handled synchronously
 /// before returning. Per-scene deactivation is latched before UIKit changes
 /// activationState. A different active scene cannot uncover an inactive one.
 @MainActor
 final class AppPrivacyCoordinator: ObservableObject {
     let store: LogStore
-    private let center: NotificationCenter
     private let scenes: @MainActor () -> [UIWindowScene]
     private let sweepExports: @MainActor () -> Bool
     private var needsExportSweep = true
-    private var observers: [NSObjectProtocol] = []
+    private let observers: NotificationRegistrations
     private var deactivating: Set<ObjectIdentifier> = []
     private var presentedSessions: [ObjectIdentifier: UUID] = [:]
 
@@ -74,55 +84,58 @@ final class AppPrivacyCoordinator: ObservableObject {
          scenes: @escaping @MainActor () -> [UIWindowScene] = {
              UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
          }, sweepExports: @escaping @MainActor () -> Bool = { ExportFiles.removeAbandonedFiles() }) {
-        self.store = store ?? LogStore()
-        self.center = center
+        self.store = store ?? LogStore(workerDisk: { try LogDisk.live() })
+        self.observers = NotificationRegistrations(center)
         self.scenes = scenes
         self.sweepExports = sweepExports
         retryAbandonedExportSweep()
-        observe(UIApplication.protectedDataWillBecomeUnavailableNotification) { coordinator, _ in
+        observe(UIApplication.protectedDataWillBecomeUnavailableNotification) { coordinator, _, _ in
             // Cover now, before the SwiftUI update/dismissal pass.
             for scene in coordinator.scenes() {
                 for window in scene.windows { SceneWindowShield.cover(window) }
             }
             coordinator.store.protectedDataWillBecomeUnavailable()
         }
-        observe(UIApplication.protectedDataDidBecomeAvailableNotification) { coordinator, _ in
+        observe(UIApplication.protectedDataDidBecomeAvailableNotification) { coordinator, _, _ in
             coordinator.reconcile(confirmedUnlock: true)
         }
         for name in [UIScene.willConnectNotification, UIScene.willEnterForegroundNotification,
                      UIScene.willDeactivateNotification, UIScene.didEnterBackgroundNotification] {
-            observe(name) { coordinator, note in
-                guard let scene = note.object as? UIWindowScene else { return }
+            observe(name) { coordinator, scene, _ in
+                guard let scene else { return }
                 coordinator.deactivating.insert(ObjectIdentifier(scene))
                 for window in scene.windows { SceneWindowShield.cover(window) }
             }
         }
-        observe(UIScene.didActivateNotification) { coordinator, note in
-            guard let scene = note.object as? UIWindowScene else { return }
+        observe(UIScene.didActivateNotification) { coordinator, scene, _ in
+            guard let scene else { return }
             coordinator.deactivating.remove(ObjectIdentifier(scene))
             coordinator.reconcile()
         }
-        observe(UIScene.didDisconnectNotification) { coordinator, note in
-            guard let scene = note.object as? UIWindowScene else { return }
+        observe(UIScene.didDisconnectNotification) { coordinator, scene, _ in
+            guard let scene else { return }
             coordinator.deactivating.remove(ObjectIdentifier(scene))
             coordinator.presentedSessions.removeValue(forKey: ObjectIdentifier(scene))
             for window in scene.windows { SceneWindowShield.cover(window) }
         }
-        observe(UIWindow.didBecomeVisibleNotification) { coordinator, note in
-            guard let window = note.object as? UIWindow, let scene = window.windowScene else { return }
+        observe(UIWindow.didBecomeVisibleNotification) { coordinator, _, window in
+            guard let window, let scene = window.windowScene else { return }
             coordinator.refresh(window: window, scene: scene)
         }
         refreshWindows()
     }
 
-    deinit { for token in observers { center.removeObserver(token) } }
-
     private func observe(_ name: Notification.Name,
-                         handler: @escaping @MainActor (AppPrivacyCoordinator, Notification) -> Void) {
-        observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                         handler: @escaping @MainActor @Sendable
+                            (AppPrivacyCoordinator, UIWindowScene?, UIWindow?) -> Void) {
+        observers.append(observers.center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+            // Never transfer arbitrary Notification.userInfo across isolation.
+            // The queue is main and lock handling must finish before returning.
+            let scene = note.object as? UIWindowScene
+            let window = note.object as? UIWindow
             MainActor.assumeIsolated {
                 guard let self else { return }
-                handler(self, note)
+                handler(self, scene, window)
             }
         })
     }

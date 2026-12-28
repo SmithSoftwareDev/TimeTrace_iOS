@@ -32,6 +32,11 @@ pins before an authorized dispatch. It requires no signing credentials.
 
 - Check the [21 original identities](../scripts/baseline-tests.txt) against
   recursive Swift source discovery. All additions are also required.
+- Require all 99 unit and integration methods. Retain all 95 prior cases
+  including the original 63. The new cases cover midnight rollback, stale
+  edits and deletes, worker cancellation and a late session result.
+  Earlier evidence with fewer methods is incomplete for this revision.
+  Record the clean source commit and tree with each native run.
 - Require successful xcodebuild and both xcresulttool commands. Verify one
   passing plan, one TimeTraceTests unit test bundle, passing suites and exactly
   one passed leaf per expected target, suite and method. Match the bundle and
@@ -107,3 +112,73 @@ synthetic upgrade installation. Include the following checks.
 Record OS/device model, test action, expected/actual result, and PASS/FAIL for
 each. Do not include personal log messages or screenshots in public issues.
 Record failures privately and repeat after fixes.
+
+## Separate simulator qualification
+
+Use a fresh clean source checkout with Python 3.9+, a matching current
+Xcode toolchain, installed runtimes and disposable account-free iPhone
+simulators. Run the complete portable suite with Python's -B flag. The
+existing manual validation workflow alone does not establish this matrix.
+
+The [qualification runner](../scripts/qualify_simulator.py) requires explicit
+--commit, --tree, --model, --runtime, --appearance, --configuration, --suite
+and --output arguments. Use reviewed full Git IDs, a simulator type suffix
+such as iPhone-SE-3rd-generation from the installed device list, an exact OS
+version and a new absolute output directory outside the checkout. It creates
+a new test simulator and deletes only that instance. No existing device or
+account should participate. Keep results private.
+
+- At exact iOS 17.0 and the current supported runtime run unit in Debug.
+  Use the smallest supported and a larger current iPhone where available.
+- Run ui in Debug and Release on both runtimes. Cover light and dark on
+  small and large supported iPhones. Include a medium display where possible.
+  UI tests use the English locale, stock software keyboard and local Files.
+  Require the actual share activity, cancellation and an explicit local
+  destination. No destination should be signed in to an account.
+- The TimeTraceUI scheme has a separate mandatory
+  [11-case inventory](../scripts/ui-tests.txt) and [result contract](../scripts/ui_gate.py).
+  A passing result requires a single UI bundle, exact suite ancestry, identifiers,
+  URLs and outcomes, all mandatory summary fields and an exact matching simulator.
+  Block missing UI affordances, unsupported result shapes and unavailable
+  runtimes. Check the contract against genuine Xcode successes and failures
+  before relying on it.
+- Inspect actual Release settings and products. Record native launch, memory,
+  model workload and interaction timing. Keep raw logs, result bundles, images
+  and performance measurements private. Inspect the verified projection
+  before forwarding it. No automatic publication is configured by this runner.
+
+Use two records for every format, including Markdown. Correct the selected
+record to the fifteenth of the previous month through the native date picker.
+Record the original and corrected spoken timestamps in a private UI test
+attachment. Require the original observation during this run and compare the
+corrected second against all four exports, allowing the last fraction to
+round to the next exact second. Never publish this attachment.
+For every successful UI run, verify the four synthetic exports in the fresh
+simulator's local Files provider before disposal. Require the same current
+UTC event instant in all four, exact Markdown, JSON and text bytes, and a
+single unencrypted PDF page whose extracted text contains only the intended
+title, message and timestamp. A provider layout change, missing output or
+unavailable PDF reader blocks acceptance. Never search a personal device.
+
+In unit runs, verify the private XCTest measurement attachment for the
+1,000, 10,000 and 20,000 entry histories. Review synchronous main-thread
+reopen, grouping, insert, edit, delete, selected export and handoff times.
+Require a second private attachment with process peak resident bytes before
+the workload and after each size. Peaks are cumulative across the process.
+They can include other tests and cannot isolate individual operations.
+A complete timing sample shows that the workload ran. Human review of the
+measurements and interaction latency is still required. Keep the attachment
+and the values private. The synthetic workload uses temporary storage and
+in-memory secrets. Test Keychain behavior independently on the native API.
+
+
+### Live workload acceptance
+
+The synchronous test interface measures the underlying work. Live opens and
+mutations now use a worker. In a separate, disposable native run, profile
+main-thread scheduling, launch, privacy notifications and memory while
+migrating and editing a dense history near the serialized limit. Verify the
+correct record after process interruption and after lock during a pending
+change. Include a large PDF and verify handoff timing. Do not infer these
+results from the synchronous test attachment. Treat any unsupported
+result metadata, missing attachment or unavailable runtime as a blocker.

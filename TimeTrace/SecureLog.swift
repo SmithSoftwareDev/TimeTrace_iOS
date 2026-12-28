@@ -2,6 +2,7 @@
 import Foundation
 import CryptoKit
 import Security
+import LocalAuthentication
 
 /// The v1/v2 JSON codec is also the authenticated v3 payload codec.
 /// The codec itself never writes a file.
@@ -12,6 +13,18 @@ enum LegacyLogCodec {
             let id: UUID
             let createdAt: Date
             let message: String
+
+            private enum CodingKeys: String, CodingKey { case id, createdAt, message, timestamp }
+
+            init(from decoder: Decoder) throws {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                // Only v2 may carry a correction. Ignoring that field in a
+                // mislabeled file would lose it during in-place migration.
+                guard !values.contains(.timestamp) else { throw LogError.invalidStore }
+                id = try values.decode(UUID.self, forKey: .id)
+                createdAt = try values.decode(Date.self, forKey: .createdAt)
+                message = try values.decode(String.self, forKey: .message)
+            }
         }
         let version: Int
         let entries: [Entry]
@@ -23,22 +36,105 @@ enum LegacyLogCodec {
 
     static let maxPayloadBytes = 64 * 1024 * 1024
 
+    // Codable may collapse duplicate keys and ignore unknown fields. Neither
+    // is safe during a destructive migration. Check object keys on the wire,
+    // including escaped spellings. JSONDecoder still validates syntax/types.
+    private static func checkFields(_ data: Data, version: Int) throws -> [Range<Int>] {
+        var rows: [Range<Int>] = []
+        var startOfRow = 0
+        // One bit per permitted field avoids allocating a Set for every row.
+        let header = 0b000011
+        let record = version == 1 ? 0b011100 : 0b111100
+        try data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var stack: [Int] = []
+            var i = 0
+            while i < bytes.count {
+                let token = bytes[i]
+                i += 1
+                switch token {
+                case 123: // {
+                    guard stack.count < 2 else { throw LogError.invalidStore }
+                    if stack.count == 1 { startOfRow = i - 1 }
+                    stack.append(0)
+                case 125: // }
+                    let fields = stack.count == 1 ? header : record
+                    guard stack.popLast() == fields else { throw LogError.invalidStore }
+                    if stack.count == 1 && version == 2 { rows.append(startOfRow..<i) }
+                case 34: // quoted key or value
+                    let start = i
+                    var escaped = false
+                    while i < bytes.count && bytes[i] != 34 {
+                        if bytes[i] == 92 {
+                            escaped = true
+                            i += 1
+                        }
+                        i += 1
+                    }
+                    guard i < bytes.count else { throw LogError.invalidStore }
+                    let end = i
+                    i += 1
+                    while i < bytes.count && (bytes[i] == 32 || bytes[i] == 9 ||
+                                                bytes[i] == 10 || bytes[i] == 13) { i += 1 }
+                    guard i < bytes.count && bytes[i] == 58 else { continue }
+                    guard !stack.isEmpty, end - start <= 6 * 9 else { throw LogError.invalidStore }
+                    let key: String
+                    if escaped {
+                        key = try JSONDecoder().decode(String.self, from: Data(bytes[(start-1)...end]))
+                    } else {
+                        key = String(decoding: bytes[start..<end], as: UTF8.self)
+                    }
+                    let bit: Int
+                    switch key {
+                    case "version": bit = 1 << 0
+                    case "entries": bit = 1 << 1
+                    case "id": bit = 1 << 2
+                    case "createdAt": bit = 1 << 3
+                    case "message": bit = 1 << 4
+                    case "timestamp": bit = 1 << 5
+                    default: throw LogError.invalidStore
+                    }
+                    let index = stack.count - 1
+                    let fields = index == 0 ? header : record
+                    guard fields & bit != 0, stack[index] & bit == 0 else { throw LogError.invalidStore }
+                    stack[index] |= bit
+                default: break
+                }
+            }
+            guard stack.isEmpty else { throw LogError.invalidStore }
+        }
+        return rows
+    }
+
     static func validate(_ entries: [LogEntry]) throws -> [LogEntry] {
         guard Set(entries.map(\.id)).count == entries.count,
               entries.allSatisfy({
-                  $0.createdAt.timeIntervalSinceReferenceDate.isFinite &&
-                  $0.timestamp.timeIntervalSinceReferenceDate.isFinite &&
+                  Timestamp.isRepresentable($0.createdAt) &&
+                  Timestamp.isRepresentable($0.timestamp) &&
                   (try? MessageRules.validate($0.message)) == $0.message
               }) else { throw LogError.invalidStore }
         return LogEntry.chronological(entries)
     }
 
+    // Offsets are useful only with the exact authenticated file they came from.
+    // Keep no second copy of plaintext or secret material in the live snapshot.
+    struct Decoded {
+        let entries: [LogEntry]
+        fileprivate let ranges: [Range<Int>]?
+    }
+
     static func decode(_ data: Data, allowV1: Bool = true) throws -> [LogEntry] {
+        try decodeIndexed(data, allowV1: allowV1).entries
+    }
+
+    static func decodeIndexed(_ data: Data, allowV1: Bool = false) throws -> Decoded {
         guard data.count <= maxPayloadBytes else { throw LogError.storageLimit }
         do {
             let decoder = JSONDecoder()
             let entries: [LogEntry]
-            switch try decoder.decode(VersionHeader.self, from: data).version {
+            let version = try decoder.decode(VersionHeader.self, from: data).version
+            let rows = try checkFields(data, version: version)
+            switch version {
             case 1 where allowV1:
                 entries = try decoder.decode(LegacyEnvelope.self, from: data).entries.map {
                     LogEntry(id: $0.id, createdAt: $0.createdAt,
@@ -48,8 +144,44 @@ enum LegacyLogCodec {
                 entries = try decoder.decode(Envelope.self, from: data).entries
             default: throw LogError.invalidStore
             }
-            return try validate(entries)
+            let ordered = try validate(entries)
+            let indexed = version == 2 && entries.count == rows.count &&
+                entries.elementsEqual(ordered, by: { $0.id == $1.id })
+            return Decoded(entries: ordered, ranges: indexed ? rows : nil)
         } catch { throw LogError.invalidStore }
+    }
+
+    /// Reuse complete, unchanged v2 objects only after authenticating the exact
+    /// prior revision. A noncanonical order takes the full encoder path. Always
+    /// decode and compare the whole sealed candidate before any disk mutation.
+    static func encodeUpdate(_ ordered: [LogEntry], previous: Decoded, payload: Data) throws -> Data {
+        guard let ranges = previous.ranges else { return try encode(ordered) }
+        var positions: [UUID: Int] = [:]
+        positions.reserveCapacity(previous.entries.count)
+        for (index, entry) in previous.entries.enumerated() { positions[entry.id] = index }
+
+        var next = Data("{\"entries\":[".utf8)
+        next.reserveCapacity(payload.count)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try payload.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            for (offset, row) in ordered.enumerated() {
+                if offset != 0 { next.append(44) }
+                if let index = positions[row.id], row.exactlyMatches(previous.entries[index]) {
+                    let range = ranges[index]
+                    guard range.upperBound <= bytes.count else { throw LogError.inconsistentStore }
+                    next.append(contentsOf: bytes[range])
+                } else {
+                    _ = try validate([row])
+                    next.append(try encoder.encode(row))
+                }
+                guard next.count <= maxPayloadBytes else { throw LogError.storageLimit }
+            }
+        }
+        next.append(contentsOf: "],\"version\":2}".utf8)
+        guard next.count <= maxPayloadBytes else { throw LogError.storageLimit }
+        return next
     }
 
     static func encode(_ entries: [LogEntry]) throws -> Data {
@@ -90,7 +222,7 @@ enum SecureLogCodec {
         }
         let symmetricKey = try key(bytes)
         do {
-            let box = try AES.GCM.SealedBox(combined: Data(data.dropFirst(header.count)))
+            let box = try AES.GCM.SealedBox(combined: data.dropFirst(header.count))
             return try AES.GCM.open(box, using: symmetricKey, authenticating: header)
         } catch { throw LogError.authenticationFailed }
     }
@@ -164,7 +296,11 @@ struct KeychainLogSecrets: LogSecrets {
         request[kSecReturnData as String] = true
         request[kSecReturnAttributes as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
-        request[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+        // Preserve the fail-closed, noninteractive read without deprecated
+        // Security constants on current SDKs.
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        request[kSecUseAuthenticationContext as String] = context
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }

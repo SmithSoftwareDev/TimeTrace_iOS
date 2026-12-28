@@ -172,4 +172,40 @@ final class ExportTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSelectedUnicodeDuplicatesAllFormatsAndPagedRendering() async throws {
+        let rows = (0..<96).map { i in
+            LogEntry(createdAt: Date(timeIntervalSince1970: 900_000),
+                     timestamp: Date(timeIntervalSince1970: Double(i)),
+                     message: "Item\(1000+i)  👩🏽‍🚀 cafe\u{301} " + String(repeating: "wrap ", count: 48) + "end")
+        }
+        let duplicate = LogEntry(createdAt: rows[0].createdAt,
+                                 timestamp: rows[0].timestamp, message: rows[0].message)
+        for format in ExportFormat.allCases {
+            let bytes = try Exporter.data(for: [duplicate] + Array(rows.reversed()), format: format)
+            let text: String
+            if format == .pdf {
+                let pdf = try XCTUnwrap(PDFDocument(data: bytes))
+                XCTAssertGreaterThan(pdf.pageCount, 1)
+                for i in 0..<pdf.pageCount {
+                    let page = try XCTUnwrap(pdf.page(at: i))
+                    XCTAssertGreaterThan(page.numberOfCharacters, 0)
+                    let image = page.thumbnail(of: CGSize(width: 150, height: 200), for: .mediaBox)
+                    XCTAssertGreaterThan(image.size.height, 0)
+                }
+                text = try XCTUnwrap(pdf.string)
+            } else {
+                text = try XCTUnwrap(String(data: bytes, encoding: .utf8))
+                XCTAssertTrue(text.contains("👩🏽‍🚀"))
+            }
+            XCTAssertEqual(text.components(separatedBy: "Item1000").count, 3)
+            for i in rows.indices {
+                XCTAssertTrue(text.contains("Item\(1000+i)"))
+                XCTAssertTrue(text.contains(Timestamp.export(rows[i].timestamp)))
+                XCTAssertFalse(text.contains(rows[i].id.uuidString))
+            }
+            XCTAssertFalse(text.contains(Timestamp.export(rows[0].createdAt)))
+        }
+    }
+
 }

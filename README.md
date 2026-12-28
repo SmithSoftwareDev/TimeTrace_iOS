@@ -91,7 +91,9 @@ upgrades can find previously saved logs and clean up old temporary exports.
   outside its control. Deletion provides no forensic erasure guarantee.
 - The app has no account, networking, analytics, ads or tracking integrations.
   Keyboards and share destinations may handle data independently. The privacy
-  manifest declares no tracking, collection or required-reason API use.
+  manifest declares no tracking or collection. It lists the file timestamp
+  category for sandbox file metadata checks (C617.1). The application checks
+  file identity, length and type to prevent redirection and unsafe sharing.
   Review the built privacy report when dependencies or system APIs change.
 
 ### Apple reference documentation
@@ -154,6 +156,7 @@ UTC timestamp. Confirm selectable text and pagination during native testing.
 | `ExportView.swift` | Selection, file type and system share sheet |
 | `Exports.swift` | Markdown, text, JSON and paginated PDF rendering |
 | `Tests/` | Chronology, persistence, migration, failures and exports |
+| `UITests/` | Simulator-only user journeys using the real app and disposable data |
 
 The app uses Apple SDK frameworks only. XCTest and PDFKit are test dependencies.
 The Python validation tools use the standard library.

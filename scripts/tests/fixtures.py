@@ -7,7 +7,10 @@ BASELINE = (ROOT / "scripts/baseline-tests.txt").read_text(encoding="utf-8").spl
 
 
 def case(name, status="Passed", suite="LogTests"):
-    return {"nodeType": "Test Case", "nodeIdentifier": f"{suite}/{name}()", "result": status}
+    identifier = f"{suite}/{name}()"
+    return {"nodeType": "Test Case", "nodeIdentifier": identifier, "result": status,
+            "name": name + "()",
+            "nodeIdentifierURL": "test://com.apple.xcode/TimeTrace/TimeTraceTests/" + identifier}
 
 
 def group(kind, name, children):

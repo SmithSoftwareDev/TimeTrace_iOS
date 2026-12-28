@@ -6,7 +6,6 @@ import json
 import re
 import sys
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 
@@ -72,14 +71,79 @@ SUITE = re.compile(r"\bclass\s+(\w+)\s*:\s*(?:XCTest\.)?XCTestCase\b")
 METHOD = re.compile(r"\bfunc\s+(test\w+)\s*\(")
 
 
+def declarations(source):
+    """Remove Swift comments and literals without consuming later declarations.
+
+    This project uses one XCTestCase per file. Skip nested comments, quoted
+    strings, raw delimiters, multiline strings and interpolated expressions.
+    Fail closed on unterminated lexical regions.
+    """
+    token = re.compile(r'//|/\*|#*(?:"""|")|[()]')
+
+    def string_end(start):
+        opener = start.group()
+        hashes = opener.count("#")
+        close = opener[hashes:] + "#" * hashes
+        escape = "\\" + "#" * hashes
+        i = start.end()
+        while i < len(source):
+            if source.startswith(close, i):
+                return i + len(close)
+            if source.startswith(escape, i):
+                i += len(escape)
+                if source.startswith("(", i):
+                    i = region(i + 1, True)[0]
+                else:
+                    i += 1
+            else:
+                i += 1
+        raise ValueError("Unterminated Swift literal")
+
+    def region(i, interpolation=False):
+        depth = int(interpolation)
+        pieces = []
+        while True:
+            match = token.search(source, i)
+            if not match:
+                if depth:
+                    raise ValueError("Unterminated interpolation")
+                pieces.append(source[i:])
+                return len(source), "".join(pieces)
+            value = match.group()
+            pieces.append(source[i:match.start()])
+            i = match.end()
+            if value in ("(", ")"):
+                pieces.append(value)
+                if interpolation:
+                    depth += 1 if value == "(" else -1
+                    if depth == 0:
+                        return i, ""
+                continue
+            pieces.append(" ")
+            if value == "//":
+                i = source.find("\n", i)
+                if i < 0:
+                    i = len(source)
+            elif value == "/*":
+                nesting = 1
+                while nesting:
+                    other = block.search(source, i)
+                    if not other:
+                        raise ValueError("Unterminated Swift comment")
+                    nesting += 1 if other.group() == "/*" else -1
+                    i = other.end()
+            else:
+                i = string_end(match)
+    block = re.compile(r"/\*|\*/")
+    return region(0)[1]
+
+
 def discover_tests(directory):
     """Recognize the project's one-XCTestCase-per-file convention."""
     tests = set()
     for path in sorted(directory.rglob("*.swift")):
         source = path.read_text(encoding="utf-8")
-        # Exclude comments and string literals from declaration matching.
-        source = re.sub(r'//[^\n]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\])*"', ' ', source,
-                        flags=re.DOTALL)
+        source = declarations(source)
         suites = SUITE.findall(source)
         methods = METHOD.findall(source)
         if methods and len(suites) != 1:
@@ -106,6 +170,10 @@ def expected_tests(directory, baseline=BASELINE):
 
 
 def read_evidence(path):
+    return parse_evidence(path.read_bytes())
+
+
+def parse_evidence(raw):
     def unique_keys(pairs):
         result = {}
         for key, value in pairs:
@@ -117,7 +185,7 @@ def read_evidence(path):
     def invalid_number(_):
         raise ValueError("Invalid JSON number")
 
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys,
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_keys,
                       parse_constant=invalid_number)
 
 
@@ -131,6 +199,36 @@ def verify_summary(summary, count):
             raise ValueError("Missing or inconsistent summary counts")
     if summary.get("testFailures") != []:
         raise ValueError("Invalid failure list")
+    # All jobs select one destination and one configuration. Some Xcode
+    # versions report only a subset of the aggregate fields here.
+    if "devicesAndConfigurations" in summary:
+        configs = summary["devicesAndConfigurations"]
+        if not isinstance(configs, list) or len(configs) != 1 or not isinstance(configs[0], dict):
+            raise ValueError("Ambiguous test configuration")
+        dest = configs[0]
+        for key, expected in required.items():
+            if key in dest and (type(dest[key]) is not int or dest[key] != expected):
+                raise ValueError("Inconsistent destination counts")
+        if dest.get("result", "Passed") != "Passed" or dest.get("testFailures", []) != []:
+            raise ValueError("Unsuccessful destination")
+
+
+def verify_unit_url(node, suffix, *, required=False):
+    # A matching suffix cannot establish the tool, project or full ancestry.
+    if required or "nodeIdentifierURL" in node:
+        if node.get("nodeIdentifierURL") != "test://com.apple.xcode/TimeTrace/" + suffix:
+            raise ValueError("Conflicting or missing unit test URL")
+
+
+def verify_plan(plan, name):
+    # Some reports omit plan identifiers. A supplied one must agree with
+    # the only reviewed plan. Unknown shapes require native schema review.
+    if plan.get("name") != name or plan.get("nodeIdentifier", name) != name:
+        raise ValueError("Missing or conflicting test plan")
+    if "nodeIdentifierURL" in plan:
+        uri = "test://com.apple.xcode/TimeTrace/" + name
+        if plan["nodeIdentifierURL"] != uri:
+            raise ValueError("Conflicting test plan URL")
 
 
 def verify_results(result, expected):
@@ -152,12 +250,16 @@ def verify_results(result, expected):
         return items
 
     bundles = children(roots[0], "Test Plan")
+    verify_plan(roots[0], "TimeTrace")
     if len(bundles) != 1:
         raise ValueError("Expected one unit test bundle")
     bundle = bundles[0]
     suites = children(bundle, "Unit test bundle")
     if bundle.get("name") not in (TARGET, TARGET + ".xctest"):
         raise ValueError("Unexpected test target")
+    if bundle.get("nodeIdentifier", TARGET) != TARGET:
+        raise ValueError("Conflicting unit test bundle identifier")
+    verify_unit_url(bundle, TARGET)
     seen_suites = set()
     for suite in suites:
         cases = children(suite, "Test Suite")
@@ -165,6 +267,10 @@ def verify_results(result, expected):
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_]\w*", name) or name in seen_suites:
             raise ValueError("Missing, malformed or repeated suite")
         seen_suites.add(name)
+        prefix = TARGET + "/" + name
+        if suite.get("nodeIdentifier", name) not in (name, prefix):
+            raise ValueError("Conflicting unit test suite identifier")
+        verify_unit_url(suite, prefix)
         for case in cases:
             if children(case, "Test Case"):
                 raise ValueError("Unexpected nested case or repetition")
@@ -178,16 +284,9 @@ def verify_results(result, expected):
             if (len(parts) != 3 or parts[:2] != [TARGET, name]
                     or identity not in expected or identity in observed):
                 raise ValueError("Unexpected or duplicate test identity")
-            if "name" in case and case["name"] not in (parts[2], parts[2] + "()"):
-                raise ValueError("Conflicting case name")
-            if "nodeIdentifierURL" in case:
-                url = case["nodeIdentifierURL"]
-                if not isinstance(url, str):
-                    raise ValueError("Malformed test URL")
-                parsed = urlsplit(url)
-                path = unquote(parsed.path).removesuffix("()")
-                if parsed.scheme != "test" or not path.endswith("/" + identity):
-                    raise ValueError("Conflicting test URL")
+            if case.get("name") != parts[2] + "()":
+                raise ValueError("Conflicting or missing case name")
+            verify_unit_url(case, identity + "()", required=True)
             observed.add(identity)
     if observed != expected:
         raise ValueError("Incomplete test run")

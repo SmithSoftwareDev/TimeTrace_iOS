@@ -28,8 +28,14 @@ review and physical acceptance. See [SECURITY.md](../SECURITY.md).
 - Keep registered temporary export files in the store, keyed by unique file
   URL. Check selected IDs against current records, authenticate the exact file
   against the committed marker and cached records, and recheck state after
-  export generation. Recheck the active app/session and registered file again
-  before constructing the native activity controller. On lock drop the live
+  export generation. Before constructing the native activity controller,
+  reauthenticate the log and compare its current binding to the one recorded
+  at preparation. Require the registered regular file, original length and
+  matching SHA-256 digest. Recheck protected data and session after reading.
+  If the log legitimately changed or the export is missing or altered, retire
+  that share. If storage authentication fails, revoke the entire session.
+  Validation covers the instant before handing off a URL. It cannot control
+  later reads by a recipient. On lock drop the live
   registry and attempt each cleanup. Retain failed removals in a pending
   queue; retry on activation/unlock, and retry failed abandoned-file sweeps
   only when no live shares are registered. Delayed share completions remove
@@ -63,3 +69,12 @@ lock, fast transitions, app-switcher appearance, and temporary-file cleanup
 must be checked on a physical iPhone. Simulator tests exercise the state
 machine, notification delivery, and real UIKit window-cover behavior, not the
 physical device lock or snapshot pipeline.
+
+### File handoff boundary
+
+The readable export root and per-export directories must not be symbolic
+links. Reject a hard link or a changed path while reading a share. Verify
+the current registered digest, length and store binding, then recheck active
+application state before creating the activity controller. The recipient
+can open a URL later. Verification is point-in-time and cannot establish the
+contents of a later external read. Failed app-owned cleanup remains pending.

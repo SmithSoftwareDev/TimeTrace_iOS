@@ -35,6 +35,11 @@ A fresh pending state with no file can only initialize an empty log. Keychain
 state may survive reinstall, and an initialized missing file is not treated as
 a fresh installation.
 
+A v1 entry derives its event time from its creation time. A v1 record that
+already contains a `timestamp` field, even a null one, has ambiguous version
+information. Initial migration rejects it before generating secrets or
+replacing the source. A v2 record still requires a valid timestamp.
+
 Ordinary mutations require the committed marker, its exact file fingerprint,
 and authentication of current on-disk contents equal to the caller's previous
 record set. A process-wide transaction lock serializes disk operations; the
@@ -49,7 +54,9 @@ interrupted transactions block mutation and sharing until authenticated reload.
 An ordinary failed write retains the previous published entries and draft;
 integrity failures revoke the view session and in-flight app-owned exports.
 Export creation independently checks the current committed file against the
-authenticated record snapshot before generating readable output.
+authenticated record snapshot before generating readable output. The share
+registry keeps the committed file digest in memory until cleanup. A later
+change to the log invalidates that prepared selection at handoff.
 
 The app requests complete file protection and directory backup exclusion.
 There is no guarantee of forensic erasure, cross-device recovery or protection
@@ -66,3 +73,65 @@ migration crosses an incompatible encoder change, retry fails closed instead
 of discarding or replacing records. See [protected-data coordination](PRIVACY_LIFECYCLE.md) for the Phase B2
 lifecycle design. Physical-device checks remain separate work. No sensitive records may be used
 until independent review and the remaining acceptance gates pass.
+
+### Reusing validated records
+
+The visible session is bound to the exact committed ciphertext digest.
+A new commit with identical records still invalidates an old session on its
+next write or share. Each operation rereads the marker, key and file and
+authenticates the whole ciphertext. The session retains record offsets
+alongside its entries. It keeps no extra decrypted file or cached key.
+
+A write may reuse unchanged JSON objects from that authenticated payload.
+The ID, creation and event times and message bytes must match. An unordered
+source falls back to full encoding. Before recording a pending transaction,
+the app authenticates, decodes and validates the entire proposed file and
+compares every record. The journal, file protection, atomic replacement,
+readback and final marker are still required. The live app performs opens
+and durable mutations on a worker, then publishes a verified snapshot on
+the main actor. The synchronous test interface uses the same transactions.
+
+### Validation at the storage boundary
+
+Only the known envelope and entry fields are accepted. Unknown or repeated
+JSON keys, including equivalent escaped spellings, fail closed before
+migration. Preserve the original file for controlled recovery if an older
+development variant included undocumented fields. Event and creation
+instants must fit the four-digit UTC export range. Check original message
+UTF-8 bytes as well as semantic equality before accepting a writer snapshot.
+
+Require a real store directory and a regular single-link file. Descriptor
+checks compare the device, inode and length with the path after reading.
+These are defense in depth for an app with no other authorized writer.
+They cannot prevent every concurrent replacement by a privileged actor.
+The privacy manifest records the file metadata category for operations
+inside the application container. Confirm the declared reason against the
+shipping SDK and built privacy report before distribution.
+
+### Write verification and memory
+
+Each mutation authenticates the current revision and verifies its records against
+the session before preparing the replacement. Separate encoding and sealing
+scopes limit the lifetime of full-size buffers. The replacement is authenticated
+and decoded before writing. File comparisons read at most 256 KiB at a time.
+Before committing the marker, the store checks the key again and requires the
+exact replacement bytes. An ambiguous failure can leave a pending revision
+for recovery on reopen. Whole-document serialization and encryption still
+require substantial memory. These checks assume the single app writer.
+
+### Worker and recovery
+
+The main actor admits one live load or mutation at a time. The worker uses
+a fresh disk handle and the same process-wide transaction lock. Captured
+edit and delete rows must still match, including the exact message bytes.
+Lock cancels the task and revokes its session. A cancelled operation can
+leave a pending journal, or can finish a replacement that already began.
+Reopen authenticates the recorded outcome. A late completion cannot
+publish into the new session.
+
+Migration computes its canonical payload once per attempt. After streaming
+the entire installed file against the prevalidated sealed candidate, it
+checks the current key, authenticates the identical bytes and verifies the
+pending payload digest again. No second decoded array is needed for this
+comparison. Record density, synchronous export generation and handoff
+validation still require memory and responsiveness testing.

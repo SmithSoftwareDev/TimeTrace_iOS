@@ -67,9 +67,65 @@ EXPORT_SELECTION_METHODS = (
     "testDeliberateSelectionExportsOnlyLiveChosenRecord",
 )
 PRIOR_JOURNAL = BASELINE + ["TimeTraceTests/LogTests/" + method for method in STORAGE_METHODS + PRIVACY_METHODS + JOURNAL_METHODS]
-CURRENT = (PRIOR_JOURNAL
+PRIOR_INTEGRATED = (PRIOR_JOURNAL
            + ["TimeTraceTests/LogTests/" + method for method in SECURITY_REVIEW_METHODS + TIMELINE_METHODS]
            + ["TimeTraceTests/ExportTests/" + method for method in EXPORT_SELECTION_METHODS])
+
+
+INTEGRITY_METHODS = (
+    "testAmbiguousLegacyTimestampPreservesOriginalAndSecrets",
+    "testHandoffRejectsChangedOrMissingExportWithoutRevokingValidSiblings",
+    "testHandoffRejectsDeletedRecordAndAllowsNewExport",
+    "testHandoffReauthenticatesAndRevokesSessionOnStoreFailure",
+    "testHandoffRejectsSymlinkAndPreservesTarget",
+    "testHandoffRechecksLockAfterValidation",
+    "testMultiChunkExportIntegrityRejectsAppendedBytes",
+)
+CURRENT = PRIOR_INTEGRATED + ["TimeTraceTests/LogTests/" + method for method in INTEGRITY_METHODS]
+CURRENT += [
+    "TimeTraceTests/LogTests/testNativeReopenTimelineAndWriteMetrics",
+]
+CURRENT += [
+    "TimeTraceTests/LogTests/testCanonicalEquivalentBytesStillRejectStaleWriter",
+    "TimeTraceTests/LogTests/testRepeatedDayGroupingMatchesIndividualCalendarResults",
+]
+CURRENT += [
+    "TimeTraceTests/LogTests/testEscapedKeysAndQuotedMessageRetainExactValues",
+    "TimeTraceTests/LogTests/testGraphemeAndExactUTF8Boundaries",
+    "TimeTraceTests/LogTests/testSeededRoundTripsPreserveCorrectedInstantsTiesAndIDs",
+    "TimeTraceTests/LogTests/testEnvelopeEveryTruncationAndSingleByteMutationRejected",
+    "TimeTraceTests/LogTests/testMalformedJournalFramesFailClosed",
+    "TimeTraceTests/LogTests/testBothMigrationsRecoverEveryInjectedBoundaryWithoutRecordChanges",
+    "TimeTraceTests/LogTests/testSupersededExportRetiresAfterEditAndRetainsIndependentIdentity",
+    "TimeTraceTests/LogTests/testReadDescriptorDetectsEqualLengthPathReplacement",
+    "TimeTraceTests/LogTests/testProtectedDataChurnRejectsAllPreviousSessions",
+    "TimeTraceTests/ExportTests/testSelectedUnicodeDuplicatesAllFormatsAndPagedRendering",
+]
+CURRENT += [
+    "TimeTraceTests/LogTests/testAmbiguousKeysNeverRewriteSourceOrInitializeSecrets",
+    "TimeTraceTests/LogTests/testLinkedStoreDirectoryCannotRedirectMigration",
+    "TimeTraceTests/LogTests/testHandoffRejectsLinkedCopyEvenWithIdenticalBytes",
+    "TimeTraceTests/LogTests/testOutOfRangeFiniteInstantsFailBeforeMigration",
+]
+CURRENT += [
+    "TimeTraceTests/LogTests/testStoreRejectsExternallyRecommittedIdenticalHistory",
+    "TimeTraceTests/LogTests/testStoreReauthenticatesSameFileAfterKeyChange",
+    "TimeTraceTests/LogTests/testWireEquivalenceAcrossReorderedUnicodeEditsAndDeletes",
+    "TimeTraceTests/LogTests/testUnorderedAuthenticatedHistoryCanBeEditedAndReopened",
+]
+CURRENT += [
+    "TimeTraceTests/LogTests/testKeyChangeDuringReplacementCannotPublishAnUnreadableCommit",
+    "TimeTraceTests/LogTests/testMigrationDetectsDifferentAuthenticatedReplacementBytes",
+    "TimeTraceTests/LogTests/testWriteReadbackChecksLateBytesAcrossMultipleChunks",
+    "TimeTraceTests/LogTests/testExportUsesProlepticUTCDatesAndFourDigitBoundaryYears",
+]
+
+CURRENT += [
+    "TimeTraceTests/LogTests/testMidnightRollbackKeepsDistinctRunsInEventOrder",
+    "TimeTraceTests/LogTests/testWorkerRejectsSupersededEditAndDeleteWithinSession",
+    "TimeTraceTests/LogTests/testWorkerLockDuringJournalCancelsBeforeReplacement",
+    "TimeTraceTests/LogTests/testWorkerReloadProtectsNewSessionFromLateCompletion",
+]
 
 
 def current_tree():
@@ -194,6 +250,14 @@ fi
             for _, suite, method in (line.split("/") for line in PRIOR_JOURNAL)))))
         self.summary.write_text(json.dumps(dict(summary(), totalTestCount=len(PRIOR_JOURNAL),
                                                 passedTests=len(PRIOR_JOURNAL))))
+        self.assert_blocked()
+
+    def test_prior_integrated_candidate_cannot_qualify_handoff_changes(self):
+        self.assertEqual(len(PRIOR_INTEGRATED), 63)
+        old = tree(*(case(method, suite=suite)
+                     for _, suite, method in (name.split("/") for name in PRIOR_INTEGRATED)))
+        self.tree.write_text(json.dumps(old))
+        self.summary.write_text(json.dumps(dict(summary(), totalTestCount=63, passedTests=63)))
         self.assert_blocked()
 
     def test_missing_xcresult_tree_blocks_success(self):
