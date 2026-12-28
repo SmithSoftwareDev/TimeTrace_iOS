@@ -1,0 +1,58 @@
+name: TimeTrace isolated native qualification
+on:
+  push:
+    branches: [ci/d-pre-native]
+    paths: [.github/workflows/qualify-native.yml]
+permissions:
+  contents: read
+concurrency:
+  group: timetrace-d-pre-native
+  cancel-in-progress: false
+jobs:
+  current-unit:
+    name: current-unit-medium-light-debug
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native' && github.run_attempt == '1' }}
+    runs-on: macos-26
+    timeout-minutes: 42
+    steps:
+      - name: Check out isolated CI harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+      - name: Check out exact reviewed source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b590770387540d08d11788516becf9c9590cfeda
+          path: source
+          persist-credentials: false
+      - name: Verify a single native workload
+        shell: bash
+        env:
+          TIMETRACE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 -B harness/.github/ci/qualify.py current-unit-medium-light-debug
+  current-ui:
+    needs: current-unit
+    name: current-ui-medium-light-debug
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native' && github.run_attempt == '1' }}
+    runs-on: macos-26
+    timeout-minutes: 42
+    steps:
+      - name: Check out isolated CI harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: harness
+          persist-credentials: false
+      - name: Check out exact reviewed source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b590770387540d08d11788516becf9c9590cfeda
+          path: source
+          persist-credentials: false
+      - name: Verify a single native workload
+        shell: bash
+        env:
+          TIMETRACE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 -B harness/.github/ci/qualify.py current-ui-medium-light-debug
