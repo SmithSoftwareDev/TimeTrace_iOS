@@ -55,6 +55,7 @@ class Status:
         self.recovery = "not_attempted"
         self.outcome = "failed"
         self.failure = None
+        self.export_review = None
 
     def blocked(self):
         def fixed(value, choices):
@@ -70,6 +71,18 @@ class Status:
             try:
                 from failure_evidence import public
                 report["test_failure"] = public(self.failure)
+                if self.failure.review is not None and self.simulator in ("passed", "failed"):
+                    from tree_diagnostics import projection
+                    report["tree_review"] = projection(self.failure.review)
+            except Exception:
+                pass
+        if (report["stage"] in ("evidence_validation", "raw_replay") and report["outcome"] == "failed"
+                and self.export_review is not None and self.simulator in ("passed", "failed")):
+            try:
+                from tree_diagnostics import projection
+                detail = projection(self.export_review)
+                if detail["issue_keys"] == "none":
+                    report["tree_review"] = detail
             except Exception:
                 pass
         return report
@@ -166,6 +179,14 @@ def invoke(invocation, out, config, model, runtime, command, log, state):
                 state.failure = inspect_failure(directory, cleanup_recorded=state.simulator in ("passed", "failed"))
             except Exception:
                 pass
+        elif (state.stage == "evidence_validation" and state.outcome == "failed"
+              and state.simulator in ("passed", "failed") and config == "Debug"
+              and (model, runtime) == ("iPhone-15", REQUIRED_SDK)):
+            try:
+                from failure_evidence import inspect_exports
+                state.export_review = inspect_exports(directory)
+            except Exception:
+                pass
         raise
     finally:
         if state.simulator in ("unknown", "failed") and (directory / "created").exists():
@@ -180,7 +201,7 @@ def validate_host():
     env = os.environ
     require(env.get("GITHUB_REPOSITORY") == "SmithSoftwareDev/TimeTrace_iOS"
             and env.get("GITHUB_REPOSITORY_ID") == "1503017113"
-            and env.get("GITHUB_REF") == "refs/heads/ci/d-pre-native-r4"
+            and env.get("GITHUB_REF") == "refs/heads/ci/d-pre-native-r5"
             and env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_RUN_ATTEMPT") == "1"
             and env.get("TIMETRACE_RUNNER_ENVIRONMENT") == "github-hosted"
             and env.get("RUNNER_OS") == "macOS" and sys.platform == "darwin", "Wrong host")
@@ -436,6 +457,10 @@ def qualify(cell, folder, log, state=None):
                 for k in ("compiled", "xcodebuild")), "Simulator identity mismatch")
         state.stage = "raw_replay"
         reconcile(data, out / "private", suite, runtime)
+        if cell == CELL and suite == "unit":
+            from failure_evidence import inspect_exports
+            state.export_review = inspect_exports(out / "private", replay_hashes=hashes)
+            require(state.export_review is None, "Conflicting unit evidence")
         state.stage = "inventory"
         count = 105 if suite == "unit" else 11
         names = ("\n".join(sorted(data["results"])) + "\n").encode()

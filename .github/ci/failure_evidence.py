@@ -14,6 +14,8 @@ import uuid
 from functools import lru_cache
 from typing import NamedTuple
 
+import tree_diagnostics as td
+
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = "TimeTraceTests"
 INVENTORY = "445fe5cf0b604345a29790b7bff471e89cc192b21a4a06d23f86928baa31d08a"
@@ -21,7 +23,9 @@ COMMANDS = {"exit_65", "nonzero", "signal", "command_timeout", "invocation_error
 BUNDLES = {"missing", "incomplete", "invalid", "read_timeout", "too_large", "unreadable",
            "partial_failure", "full_failure", "no_cases", "not_inspected"}
 REPORTS = {"assertion", "host_launch", "process_crash", "timeout", "multiple", "unknown"}
-REJECTIONS = {"result", "configuration", "destination", "counts", "issues", "tree", "agreement"}
+REJECTIONS = {"result", "configuration", "destination", "counts", "issues", "inspection", "contract"}
+TREE_CODES = {"tree_" + field for field in td.FIELDS}
+REJECTIONS |= TREE_CODES
 FIELDS = ("totalTestCount", "passedTests", "failedTests", "skippedTests", "expectedFailures")
 LIMIT = 1024 * 1024
 MAX_NAMES = 3
@@ -34,6 +38,7 @@ class Failure(NamedTuple):
     counts: tuple = ()
     identities: tuple = ()
     rejected_at: str = ""
+    review: object = None
 
 
 class TooLarge(Exception):
@@ -65,6 +70,9 @@ def public(item):
         check(item.bundle in {"not_inspected", "unreadable", "invalid"})
     result = dict(command=item.command, bundle=item.bundle, reported=item.reported)
     check(type(item.rejected_at) is str)
+    if item.review is not None or item.rejected_at in TREE_CODES:
+        detail = td.projection(item.review)
+        check(detail["issue_keys"] != "none" and item.rejected_at == "tree_" + detail["checks"][0][0])
     if item.rejected_at:
         check(item.command in {"exit_65", "nonzero"} and item.bundle == "invalid" and item.rejected_at in REJECTIONS)
         result["rejected_at"] = item.rejected_at
@@ -258,13 +266,25 @@ def reconcile(command, summary, tree, created):
         markers = {reported_kind(issue) for issue in issues}
         marker = next(iter(markers)) if len(markers) == 1 else "multiple"
         if not total:
+            check(not any(td.target_conflicts(summary, dest, tree)))
             check(tree["testNodes"] == [] and marker in ("host_launch", "process_crash", "timeout"))
-            check(all(issue.get(k) in (None, "") for issue in issues for k in ("testIdentifierString", "testName", "testIdentifierURL")))
+            check(all(issue.get(k) in (None, "") for issue in issues for k in ("testIdentifierString", "testName", "testIdentifierURL", "nodeIdentifier", "nodeIdentifierURL")))
+            check(all(issue.get("result", "Failed") == "Failed" and issue.get("children", []) == []
+                      for issue in issues))
+            for key in FIELDS + ("testFailures",):
+                if key in tree:
+                    check(json.dumps(tree[key], sort_keys=True) == json.dumps(summary[key], sort_keys=True))
             return Failure(command, "no_cases", marker)
         check(failed > 0)
-        phase = "tree"
+        phase = "inspection"
+        findings = td.examine(tree, expected, counts[:4], issues, outcome="Failed",
+                              summary=summary, destination=dest)
+        if findings.findings:
+            return Failure(command, "invalid", rejected_at="tree_" + findings.findings[0][0], review=findings)
+        # Independent backstop. The original attribution contract still has
+        # to succeed even when the structural observations found no problem.
+        phase = "contract"
         rows = observed_cases(one(tree["testNodes"]), gate, expected)
-        phase = "agreement"
         bad = {k for k, v in rows.items() if v == "Failed"}
         check(len(rows) == total and len(bad) == failed and sum(v == "Skipped" for v in rows.values()) == skipped)
         check(bad == {failed_identity(issue, expected) for issue in issues})
@@ -274,13 +294,59 @@ def reconcile(command, summary, tree, created):
         return Failure(command, "invalid", rejected_at=phase)
 
 
-def small_file(path, limit):
+def small_bytes(path, limit):
     info = path.lstat()
     check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= limit)
     with path.open("rb") as stream:
         val = stream.read(limit + 1)
     check(len(val) == info.st_size)
-    return val.decode("ascii")
+    return val
+
+
+def small_file(path, limit):
+    return small_bytes(path, limit).decode("ascii")
+
+
+def inspect_exports(directory, *, replay_hashes=None):
+    """Check exported views after rejection or add a stricter veto at replay.
+
+    No command failure is inferred. Replay binds these bytes to both pinned
+    readers. An observation can only block, never supply a pass.
+    """
+    check(directory.is_dir() and not directory.is_symlink() and not directory.parent.is_symlink())
+    check(not os.path.lexists(directory / "test-command"))
+    created = small_file(directory / "created", 36).lower()
+    check(created == str(uuid.UUID(created)))
+    gate, expected = contract()
+    raw = [small_bytes(directory / key, LIMIT) for key in ("summary.json", "tests.json")]
+    if replay_hashes is not None:
+        check([hashlib.sha256(part).hexdigest() for part in raw] == replay_hashes)
+    summary, tree = map(gate.parse_evidence, raw)
+    for view in (summary, tree):
+        check(type(view) is dict)
+        json.dumps(view, allow_nan=False)
+    gate.verify_summary(summary, len(expected))
+    dest = one(summary["devicesAndConfigurations"])
+    check_configuration(summary, dest, tree)
+    device = dest["device"]
+    destination(device, created)
+    if "devices" in tree:
+        other = one(tree["devices"])
+        destination(other, created)
+        if "osBuildNumber" in other and "osBuildNumber" in device:
+            check(other["osBuildNumber"] == device["osBuildNumber"])
+    try:
+        gate.verify_results(tree, expected)
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+        # On the rejection path, reproduce the gate before projecting reasons.
+        if replay_hashes is not None:
+            raise
+    else:
+        if replay_hashes is None:
+            return None
+    review = td.examine(tree, expected, (105, 105, 0, 0), [], outcome="Passed",
+                              summary=summary, destination=dest)
+    return review if review.findings else None
 
 
 def inspect_failure(directory, *, cleanup_recorded):
