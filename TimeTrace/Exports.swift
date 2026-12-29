@@ -21,7 +21,6 @@ enum ExportFormat: String, CaseIterable, Identifiable {
     }
 }
 
-@MainActor
 enum Exporter {
     private struct Record: Encodable {
         let message: String
@@ -31,78 +30,106 @@ enum Exporter {
     static func data(for entries: [LogEntry], format: ExportFormat) throws -> Data {
         guard !entries.isEmpty else { throw LogError.emptyExport }
         let formatter = Timestamp.exportFormatter()
-        let records = LogEntry.chronological(entries).map {
-            Record(message: $0.message, timestamp: Timestamp.export($0.timestamp, using: formatter))
-        }
-        switch format {
-        case .json:
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-            return try encoder.encode(records)
-        case .markdown:
-            let rows = records.map { "- \(escapeMarkdown($0.message)) — \($0.timestamp)" }
-            return Data(("# TimeTrace\n\n" + rows.joined(separator: "\n") + "\n").utf8)
-        case .text:
-            let rows = records.map { "\($0.message) — \($0.timestamp)" }
-            return Data((rows.joined(separator: "\n") + "\n").utf8)
-        case .pdf:
-            return try pdf(records)
-        }
-    }
-
-    // CommonMark permits backslash escaping all ASCII punctuation.
-    private static func escapeMarkdown(_ message: String) -> String {
-        let punctuation = CharacterSet(charactersIn:
-            "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
-        )
-        return message.unicodeScalars.map {
-            punctuation.contains($0) ? "\\\($0)" : String($0)
-        }.joined()
-    }
-
-    private static func pdf(_ records: [Record]) throws -> Data {
-        let document = NSMutableAttributedString(string: "TimeTrace\n\n", attributes: [
-            .font: UIFont.boldSystemFont(ofSize: 21), .foregroundColor: UIColor.black
-        ])
-        for record in records {
-            document.append(NSAttributedString(string: record.message + "\n", attributes: [
-                .font: UIFont.systemFont(ofSize: 13), .foregroundColor: UIColor.black
-            ]))
-            document.append(NSAttributedString(string: record.timestamp + "\n\n", attributes: [
-                .font: UIFont.systemFont(ofSize: 10), .foregroundColor: UIColor.darkGray
-            ]))
-        }
-        let bounds = CGRect(x: 0, y: 0, width: 612, height: 792)
-        let frameBounds = bounds.insetBy(dx: 42, dy: 42)
-        let framesetter = CTFramesetterCreateWithAttributedString(document as CFAttributedString)
-        let renderer = UIGraphicsPDFRenderer(bounds: bounds)
-        var stalled = false
-        let result = renderer.pdfData { context in
-            var offset = 0
-            while offset < document.length {
-                context.beginPage()
-                let cg = context.cgContext
-                cg.saveGState()
-                cg.translateBy(x: 0, y: bounds.height)
-                cg.scaleBy(x: 1, y: -1)
-                cg.textMatrix = .identity
-                let path = CGPath(rect: frameBounds, transform: nil)
-                let frame = CTFramesetterCreateFrame(
-                    framesetter, CFRange(location: offset, length: 0), path, nil
-                )
-                let visible = CTFrameGetVisibleStringRange(frame)
-                guard visible.length > 0 else {
-                    cg.restoreGState()
-                    stalled = true
-                    break
+        let ordered = LogEntry.chronological(entries)
+        var bytes = Data()
+        if format == .markdown { bytes.append(contentsOf: "# TimeTrace\n\n".utf8) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        var records: [Record] = []
+        for (index, entry) in ordered.enumerated() {
+            if index.isMultiple(of: 128) { try Task.checkCancellation() }
+            let stamp = Timestamp.export(entry.timestamp, using: formatter)
+            switch format {
+            case .json, .pdf:
+                records.append(Record(message: entry.message, timestamp: stamp))
+                if format == .json && (records.count == 1024 || index == ordered.count - 1) {
+                    let part = try encoder.encode(records)
+                    guard part.first == 91, part.last == 93 else { throw LogError.invalidStore }
+                    // Join complete pretty-printed array bodies without a second
+                    // document-sized object graph.
+                    if !bytes.isEmpty {
+                        guard bytes.last == 10 else { throw LogError.invalidStore }
+                        bytes.removeLast()
+                        bytes.append(44)
+                    } else { bytes.append(91) }
+                    bytes.append(part.dropFirst().dropLast())
+                    records.removeAll(keepingCapacity: true)
                 }
-                CTFrameDraw(frame, cg)
-                cg.restoreGState()
-                offset += visible.length
+            case .markdown, .text:
+                if format == .markdown {
+                    bytes.append(contentsOf: "- ".utf8)
+                    // CommonMark escapes only single-byte ASCII punctuation.
+                    var line = [UInt8]()
+                    line.reserveCapacity(entry.message.utf8.count)
+                    for byte in entry.message.utf8 {
+                        switch byte {
+                        case 33...47, 58...64, 91...96, 123...126: line.append(92)
+                        default: break
+                        }
+                        line.append(byte)
+                    }
+                    bytes.append(contentsOf: line)
+                } else {
+                    bytes.append(contentsOf: entry.message.utf8)
+                }
+                bytes.append(contentsOf: " — ".utf8)
+                bytes.append(contentsOf: stamp.utf8)
+                bytes.append(10)
             }
         }
-        guard !stalled else { throw LogError.pdfLayout }
-        return result
+        try Task.checkCancellation()
+        if format == .pdf { return try pdf(records) }
+        if format == .json { bytes.append(93) }
+        return bytes
+    }
+
+    // Use worker-local Core Graphics and Core Text objects only. Lay out
+    // bounded groups, checking cancellation between pages and groups.
+    private static func pdf(_ records: [Record]) throws -> Data {
+        var bounds = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let path = CGPath(rect: bounds.insetBy(dx: 42, dy: 42), transform: nil)
+        let result = NSMutableData()
+        guard let consumer = CGDataConsumer(data: result as CFMutableData),
+              let context = CGContext(consumer: consumer, mediaBox: &bounds, nil),
+              let title = CTFontCreateUIFontForLanguage(.emphasizedSystem, 21, nil),
+              let body = CTFontCreateUIFontForLanguage(.system, 13, nil),
+              let time = CTFontCreateUIFontForLanguage(.system, 10, nil) else { throw LogError.pdfLayout }
+        func styled(_ text: String, _ font: CTFont, gray: CGFloat = 0) -> NSAttributedString {
+            NSAttributedString(string: text, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: gray, alpha: 1)
+            ])
+        }
+        for first in stride(from: 0, to: records.count, by: 128) {
+            try Task.checkCancellation()
+            try autoreleasepool {
+                let document = NSMutableAttributedString(string: "")
+                if first == 0 { document.append(styled("TimeTrace\n\n", title)) }
+                for record in records[first..<min(first + 128, records.count)] {
+                    document.append(styled(record.message + "\n", body))
+                    document.append(styled(record.timestamp + "\n\n", time, gray: 0.33))
+                }
+                let layout = CTFramesetterCreateWithAttributedString(document as CFAttributedString)
+                var offset = 0
+                while offset < document.length {
+                    try Task.checkCancellation()
+                    let frame = CTFramesetterCreateFrame(layout, CFRange(location: offset, length: 0), path, nil)
+                    let visible = CTFrameGetVisibleStringRange(frame)
+                    guard visible.location == offset, visible.length > 0,
+                          visible.length <= document.length - offset else { throw LogError.pdfLayout }
+                    context.beginPDFPage(nil)
+                    context.saveGState()
+                    context.textMatrix = .identity
+                    CTFrameDraw(frame, context)
+                    context.restoreGState()
+                    context.endPDFPage()
+                    offset += visible.length
+                }
+            }
+        }
+        context.closePDF()
+        guard result.length > 0 else { throw LogError.pdfLayout }
+        return result as Data
     }
 }
 
@@ -173,9 +200,15 @@ enum ExportFiles {
     static func make(entries: [LogEntry], format: ExportFormat,
                      onCleanupFailure: (ShareFile) -> Void = { _ in }) throws -> ShareFile {
         let data = try Exporter.data(for: entries, format: format)
+        return try publish(data, digest: SecureLogCodec.digest(data), format: format,
+                           onCleanupFailure: onCleanupFailure)
+    }
+
+    static func publish(_ data: Data, digest: Data, format: ExportFormat,
+                        onCleanupFailure: (ShareFile) -> Void) throws -> ShareFile {
         let folder = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let url = folder.appendingPathComponent("TimeTrace.\(format.rawValue)")
-        let file = ShareFile(url: url, size: data.count, digest: SecureLogCodec.digest(data))
+        let file = ShareFile(url: url, size: data.count, digest: digest)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
                                                     attributes: [.protectionKey: FileProtectionType.complete])

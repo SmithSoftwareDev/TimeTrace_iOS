@@ -39,7 +39,7 @@ enum LegacyLogCodec {
     // Codable may collapse duplicate keys and ignore unknown fields. Neither
     // is safe during a destructive migration. Check object keys on the wire,
     // including escaped spellings. JSONDecoder still validates syntax/types.
-    private static func checkFields(_ data: Data, version: Int) throws -> [Range<Int>] {
+    private static func checkFields(_ data: Data, version: Int?) throws -> [Range<Int>] {
         var rows: [Range<Int>] = []
         var startOfRow = 0
         // One bit per permitted field avoids allocating a Set for every row.
@@ -50,6 +50,7 @@ enum LegacyLogCodec {
             var stack: [Int] = []
             var i = 0
             while i < bytes.count {
+                if i & 0xffff == 0 { try Task.checkCancellation() }
                 let token = bytes[i]
                 i += 1
                 switch token {
@@ -59,8 +60,10 @@ enum LegacyLogCodec {
                     stack.append(0)
                 case 125: // }
                     let fields = stack.count == 1 ? header : record
-                    guard stack.popLast() == fields else { throw LogError.invalidStore }
-                    if stack.count == 1 && version == 2 { rows.append(startOfRow..<i) }
+                    let allowLegacy = version == nil && stack.count == 2
+                    guard let found = stack.popLast(), found == fields || (allowLegacy && found == 0b011100)
+                        else { throw LogError.invalidStore }
+                    if stack.count == 1 { rows.append(startOfRow..<i) }
                 case 34: // quoted key or value
                     let start = i
                     var escaped = false
@@ -107,12 +110,16 @@ enum LegacyLogCodec {
     }
 
     static func validate(_ entries: [LogEntry]) throws -> [LogEntry] {
-        guard Set(entries.map(\.id)).count == entries.count,
-              entries.allSatisfy({
-                  Timestamp.isRepresentable($0.createdAt) &&
-                  Timestamp.isRepresentable($0.timestamp) &&
-                  (try? MessageRules.validate($0.message)) == $0.message
-              }) else { throw LogError.invalidStore }
+        var ids = Set<UUID>()
+        ids.reserveCapacity(entries.count)
+        for (index, entry) in entries.enumerated() {
+            if index.isMultiple(of: 2048) { try Task.checkCancellation() }
+            guard ids.insert(entry.id).inserted, Timestamp.isRepresentable(entry.createdAt),
+                  Timestamp.isRepresentable(entry.timestamp),
+                  (try? MessageRules.validate(entry.message)) == entry.message else {
+                throw LogError.invalidStore
+            }
+        }
         return LogEntry.chronological(entries)
     }
 
@@ -127,9 +134,77 @@ enum LegacyLogCodec {
         try decodeIndexed(data, allowV1: allowV1).entries
     }
 
+    // Decode the exact surrounding envelope with an empty entries array,
+    // then decode independent batches. Enforce the entire wire grammar at
+    // every splice, including whitespace and either header field order.
+    private static let batch = 2048
+
+    private static func bounded(_ data: Data, allowV1: Bool) throws -> Decoded? {
+        guard data.count >= 1024 * 1024 else { return nil }
+        let rows = try checkFields(data, version: nil)
+        guard let lower = rows.first?.lowerBound, let upper = rows.last?.upperBound else { return nil }
+        try data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            func space(_ b: UInt8) -> Bool { b == 32 || b == 9 || b == 10 || b == 13 }
+            var left = lower
+            var right = upper
+            while left > 0 && space(bytes[left - 1]) { left -= 1 }
+            while right < bytes.count && space(bytes[right]) { right += 1 }
+            guard left > 0, bytes[left - 1] == 91, right < bytes.count, bytes[right] == 93
+                else { throw LogError.invalidStore }
+            for i in rows.indices.dropFirst() {
+                var gap = rows[i - 1].upperBound
+                let stop = rows[i].lowerBound
+                while gap < stop && space(bytes[gap]) { gap += 1 }
+                guard gap < stop, bytes[gap] == 44 else { throw LogError.invalidStore }
+                gap += 1
+                while gap < stop && space(bytes[gap]) { gap += 1 }
+                guard gap == stop else { throw LogError.invalidStore }
+            }
+        }
+        var frame = Data(data.prefix(lower))
+        frame.append(data.dropFirst(upper))
+        let decoder = JSONDecoder()
+        let envelope = try decoder.decode(Envelope.self, from: frame)
+        let version = envelope.version
+        guard envelope.entries.isEmpty, version == 2 || (allowV1 && version == 1) else {
+            throw LogError.invalidStore
+        }
+        // V1's custom decoder rejects a correction, and every V2 row
+        // requires one. The scanner has already rejected extra keys.
+        var entries = [LogEntry]()
+        entries.reserveCapacity(rows.count)
+        var start = 0
+        while start < rows.count {
+            try Task.checkCancellation()
+            let first = rows[start].lowerBound
+            var end = start + 1
+            while end < rows.count && end - start < batch &&
+                    rows[end].upperBound - first <= 2 * 1024 * 1024 { end += 1 }
+            let last = rows[end - 1].upperBound
+            var chunk = Data([91])
+            chunk.append(data[(data.startIndex + first)..<(data.startIndex + last)])
+            chunk.append(93)
+            if version == 2 {
+                entries += try decoder.decode([LogEntry].self, from: chunk)
+            } else {
+                entries += try decoder.decode([LegacyEnvelope.Entry].self, from: chunk).map {
+                    LogEntry(id: $0.id, createdAt: $0.createdAt,
+                             timestamp: $0.createdAt, message: $0.message)
+                }
+            }
+            guard entries.count == end else { throw LogError.invalidStore }
+            start = end
+        }
+        let ordered = try validate(entries)
+        let indexed = version == 2 && entries.elementsEqual(ordered, by: { $0.id == $1.id })
+        return Decoded(entries: ordered, ranges: indexed ? rows : nil)
+    }
+
     static func decodeIndexed(_ data: Data, allowV1: Bool = false) throws -> Decoded {
         guard data.count <= maxPayloadBytes else { throw LogError.storageLimit }
         do {
+            if let fast = try bounded(data, allowV1: allowV1) { return fast }
             let decoder = JSONDecoder()
             let entries: [LogEntry]
             let version = try decoder.decode(VersionHeader.self, from: data).version
@@ -148,7 +223,8 @@ enum LegacyLogCodec {
             let indexed = version == 2 && entries.count == rows.count &&
                 entries.elementsEqual(ordered, by: { $0.id == $1.id })
             return Decoded(entries: ordered, ranges: indexed ? rows : nil)
-        } catch { throw LogError.invalidStore }
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw LogError.invalidStore }
     }
 
     /// Reuse complete, unchanged v2 objects only after authenticating the exact
@@ -167,6 +243,7 @@ enum LegacyLogCodec {
         try payload.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             for (offset, row) in ordered.enumerated() {
+                if offset.isMultiple(of: batch) { try Task.checkCancellation() }
                 if offset != 0 { next.append(44) }
                 if let index = positions[row.id], row.exactlyMatches(previous.entries[index]) {
                     let range = ranges[index]
@@ -188,7 +265,18 @@ enum LegacyLogCodec {
         let ordered = try validate(entries)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(Envelope(version: 2, entries: ordered))
+        // Preserve the exact canonical payload bytes bound by pending
+        // migration markers, including Foundation's escaping and numbers.
+        var data = Data("{\"entries\":[".utf8)
+        for start in stride(from: 0, to: ordered.count, by: batch) {
+            try Task.checkCancellation()
+            let part = try encoder.encode(Array(ordered[start..<min(ordered.count, start + batch)]))
+            if start != 0 { data.append(44) }
+            guard part.first == 91, part.last == 93 else { throw LogError.invalidStore }
+            guard part.count - 2 <= maxPayloadBytes - data.count else { throw LogError.storageLimit }
+            data.append(part.dropFirst().dropLast())
+        }
+        data.append(contentsOf: "],\"version\":2}".utf8)
         guard data.count <= maxPayloadBytes else { throw LogError.storageLimit }
         return data
     }

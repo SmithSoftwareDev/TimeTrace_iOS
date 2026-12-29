@@ -53,7 +53,10 @@ class InventoryTests(unittest.TestCase):
         previous = ("\n".join(sorted(CURRENT[:95])) + "\n").encode()
         self.assertEqual(hashlib.sha256(previous).hexdigest(),
                          "4ccf3d70b32a0af74cd0902240012339d4f6745739ab6ea075c4d8248e7a2b46")
-        self.assertEqual(len(CURRENT), 99)
+        published = ("\n".join(sorted(CURRENT[:99])) + "\n").encode()
+        self.assertEqual(hashlib.sha256(published).hexdigest(),
+                         "1a6a325b404b3ed655cd28b972d8f670515fd32edcb9f3fedb4a99e8d25e29a7")
+        self.assertEqual(len(CURRENT), 105)
         self.assertEqual(len(set(CURRENT)), len(CURRENT))
         self.assertEqual(expected_tests(ROOT / "Tests"), set(CURRENT))
 

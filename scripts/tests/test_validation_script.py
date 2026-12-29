@@ -126,6 +126,14 @@ CURRENT += [
     "TimeTraceTests/LogTests/testWorkerLockDuringJournalCancelsBeforeReplacement",
     "TimeTraceTests/LogTests/testWorkerReloadProtectsNewSessionFromLateCompletion",
 ]
+CURRENT += [
+    "TimeTraceTests/LogTests/testBoundedCodecPreservesWireBytesAndRejectsCrossBatchSplices",
+    "TimeTraceTests/LogTests/testLargeLegacyPendingMarkerReusesOriginalCanonicalPayload",
+    "TimeTraceTests/LogTests/testWorkerExportPreservesJSONAcrossBatchAndRejectsRevisionDrift",
+    "TimeTraceTests/LogTests/testWorkerExportCannotPublishAcrossLockOrCancellation",
+    "TimeTraceTests/LogTests/testWorkerPublicationFailureLatchesMissedProtectedDataLoss",
+    "TimeTraceTests/LogTests/testWorkerCancellationCannotDiscardKnownIntegrityFailure",
+]
 
 
 def current_tree():

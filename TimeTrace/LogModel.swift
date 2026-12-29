@@ -55,17 +55,21 @@ struct LogEntry: Codable, Equatable, Identifiable {
     }
 
     static func chronological(_ entries: [LogEntry]) -> [LogEntry] {
-        entries.sorted {
-            if $0.timestamp == $1.timestamp {
+        func earlier(_ lhs: LogEntry, _ other: LogEntry) -> Bool {
+            if lhs.timestamp == other.timestamp {
                 // UUID text has fixed-width hexadecimal groups in byte order.
                 // The same ordering needs no temporary strings for tied instants.
-                let rhs = $1.id.uuid
-                return withUnsafeBytes(of: $0.id.uuid) { left in
+                let rhs = other.id.uuid
+                return withUnsafeBytes(of: lhs.id.uuid) { left in
                     withUnsafeBytes(of: rhs) { right in left.lexicographicallyPrecedes(right) }
                 }
             }
-            return $0.timestamp < $1.timestamp
+            return lhs.timestamp < other.timestamp
         }
+        for i in entries.indices.dropFirst() where earlier(entries[i], entries[i - 1]) {
+            return entries.sorted(by: earlier)
+        }
+        return entries
     }
 }
 

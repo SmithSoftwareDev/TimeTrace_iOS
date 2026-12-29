@@ -96,7 +96,7 @@ def inspect_results(summary_path, tree_path, mode, udid, runtime, model=None, os
         require(mode == "unit", "Unknown suite")
         required = expected_tests(ROOT / "Tests")
         verify_summary(summary, len(required))
-        require(verify_results(tree, required) == len(required) == 99, "Unit count mismatch")
+        require(verify_results(tree, required) == len(required) == 105, "Unit count mismatch")
         names = sorted(required)
         target = "TimeTraceTests"
     counts = {k: summary[k] for k in ("result", "totalTestCount", "passedTests", "failedTests",
@@ -213,7 +213,17 @@ def read_plist(path):
     return plistlib.loads(path.read_bytes())
 
 
+def mark(private, label):
+    # A fresh private directory belongs to this invocation. No tool output,
+    # arguments, exception strings or record data enter the stage journal.
+    with (private / "stages").open("ab") as journal:
+        journal.write(label.encode("ascii") + b"\n")
+
+
 def run(args, private, log):
+    def stage(label):
+        mark(private, label)
+
     def command(*parts, timeout=180):
         p = subprocess.run(parts, cwd=ROOT, stderr=log, stdout=subprocess.PIPE,
                            timeout=timeout, text=True)
@@ -222,27 +232,40 @@ def run(args, private, log):
         p.check_returncode()
         return p.stdout.strip()
 
+    stage("source")
     source_identity(command, args.commit, args.tree)
     require(args.suite != "unit" or args.configuration == "Debug",
             "Do not enable testability for the shipping app")
     model = checked(args.model, r"iPhone-[A-Za-z0-9-]{1,48}")
+    stage("toolchain")
     xcode = checked(command("xcodebuild", "-version"), r"Xcode [0-9.]+\nBuild version [A-Za-z0-9]+")
     sdk = command("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version")
     require(version(sdk) >= version(args.runtime), "Incompatible SDK")
+    if "TIMETRACE_REQUIRED_XCODE" in os.environ:
+        require(xcode == os.environ["TIMETRACE_REQUIRED_XCODE"] and
+                sdk == os.environ["TIMETRACE_REQUIRED_SDK"], "Selected toolchain changed")
+    stage("runtime")
     runtimes = json.loads(command("xcrun", "simctl", "list", "runtimes", "-j"))
     runtime = runtime_id(runtimes, args.runtime)
     selected = [item for item in runtimes["runtimes"] if item["identifier"] == runtime]
     require(len(selected) == 1, "Ambiguous selected runtime")
     os_build = selected[0].get("buildversion")
     device_type = "com.apple.CoreSimulator.SimDeviceType." + model
-    device = command("xcrun", "simctl", "create", "TimeTraceQualification", device_type, runtime)
-    uuid.UUID(device)
+    stage("creation")
+    name = "TimeTrace-" + hashlib.sha256(str(private).encode()).hexdigest()[:24]
+    device = command("xcrun", "simctl", "create", name, device_type, runtime)
+    require(device.lower() == str(uuid.UUID(device)), "Malformed identifier")
     try:
+        stage("boot")
+        # Kept only for bounded outer recovery if this process is interrupted.
+        with (private / "created").open("x") as receipt:
+            receipt.write(device)
         command("xcrun", "simctl", "boot", device)
         command("xcrun", "simctl", "bootstatus", device, "-b", timeout=240)
         devices = json.loads(command("xcrun", "simctl", "list", "devices", "-j"))["devices"][runtime]
         require(sum(1 for d in devices if d["udid"] == device and d["state"] == "Booted" and
                     d["deviceTypeIdentifier"] == device_type) == 1, "Wrong simulated phone")
+        stage("appearance")
         command("xcrun", "simctl", "ui", device, "appearance", args.appearance)
         require(command("xcrun", "simctl", "ui", device, "appearance").lower() == args.appearance,
                 "Appearance mismatch")
@@ -251,24 +274,39 @@ def run(args, private, log):
         build = ["xcodebuild", "-project", "TimeTrace.xcodeproj", "-scheme", scheme,
                  "-configuration", args.configuration, "-destination", "platform=iOS Simulator,id="+device,
                  "-destination-timeout", "180", "-derivedDataPath", str(private/"derived"),
-                 "-resultBundlePath", str(result), "-parallel-testing-enabled", "NO",
+                 "-parallel-testing-enabled", "NO",
                  "SWIFT_TREAT_WARNINGS_AS_ERRORS=YES", "GCC_TREAT_WARNINGS_AS_ERRORS=YES",
-                 "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", "test"]
-        # No retries. Preserve even an unsuccessful xcresult privately.
+                 "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO"]
+        # One build, one execution, no retries. Both share the same source,
+        # derived products, scheme, simulator and 30-minute time budget.
+        stage("compilation")
+        deadline = time.monotonic() + 1800
+        compiled = subprocess.run(build + ["build-for-testing"], cwd=ROOT,
+                                  stdout=log, stderr=log, timeout=1800).returncode
+        require(type(compiled) is int and compiled == 0, "Native compilation command failed")
+        stage("test_execution")
         started = time.time()
-        status = subprocess.run(build, cwd=ROOT, stdout=log, stderr=log, timeout=1800).returncode
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "No execution budget")
+        status = subprocess.run(build + ["-resultBundlePath", str(result), "test-without-building"],
+                                cwd=ROOT, stdout=log, stderr=log, timeout=remaining).returncode
         finished = time.time()
+        require(type(status) is int and status == 0, "Native test command failed")
         paths = []
-        for category in ("summary", "tests"):
+        for category, label in (("summary", "summary_export"), ("tests", "tree_export")):
+            stage(label)
             path = private / (category+".json")
             with path.open("xb") as f:
                 subprocess.run(["xcrun", "xcresulttool", "get", "test-results", category,
                                 "--path", str(result)], stdout=f, stderr=log, timeout=120, check=True)
             paths.append(path)
-        require(status == 0, "Native test command failed")
+        stage("evidence_validation")
         evidence = inspect_results(*paths, args.suite, device, args.runtime, model, os_build)
-        evidence["supplemental"] = native_evidence.collect(args.suite, command, result, device, started, finished)
+        stage("attachment_export")
+        evidence["supplemental"] = native_evidence.collect(
+            args.suite, command, result, device, started, finished, progress=stage)
         if args.configuration == "Release":
+            stage("product_validation")
             settings = json.loads(command("xcodebuild", "-project", "TimeTrace.xcodeproj", "-scheme", scheme,
                                           "-configuration", "Release", "-destination", "platform=iOS Simulator,id="+device,
                                           "-derivedDataPath", str(private/"derived"), "-showBuildSettings", "-json",
@@ -282,10 +320,20 @@ def run(args, private, log):
         evidence.update(commit=args.commit, tree=args.tree, suite=args.suite,
                         configuration=args.configuration, platform="iOS Simulator",
                         runtime=args.runtime, model=model, appearance=args.appearance,
-                        sdk=sdk, xcode=xcode, clean=True, xcodebuild=status)
+                        sdk=sdk, xcode=xcode, clean=True, compiled=compiled, xcodebuild=status)
+        stage("validated")
     finally:
-        # Only discard the simulator created by this invocation.
-        command("xcrun", "simctl", "delete", device)
+        # Preserve the original failed stage even if deletion also fails.
+        primary = sys.exc_info()[0] is not None
+        try:
+            command("xcrun", "simctl", "delete", device, timeout=60)
+        except Exception:
+            stage("cleanup_failed")
+            if not primary:
+                raise
+        else:
+            stage("cleanup_passed")
+    stage("source_postcheck")
     source_identity(command, args.commit, args.tree)
     return evidence
 
@@ -311,8 +359,10 @@ def main():
         except Exception:
             traceback.print_exc(file=log)
             return 1
+    mark(private, "projection")
     payload = json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()
     (out/"verified.json").write_bytes(payload)
+    mark(private, "complete")
     print("Verified simulator evidence SHA-256", hashlib.sha256(payload).hexdigest())
     return 0
 

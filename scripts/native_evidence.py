@@ -160,12 +160,14 @@ def saved_outputs(folder, started, finished, pdf_text, *, observed=None):
     return {ext: hashlib.sha256(value).hexdigest() for ext, value in data.items()}
 
 
-def collect(suite, command, result, device, started, finished):
+def collect(suite, command, result, device, started, finished, progress=None):
     require(suite in ("unit", "ui"), "Unknown evidence type")
     out = result.parent / "attachments"
     require(not out.exists() and not out.is_symlink(), "Stale attachment export")
     command("xcrun", "xcresulttool", "export", "attachments", "--path", str(result),
             "--output-path", str(out))
+    if progress is not None:
+        progress("attachment_validation")
     if suite == "unit":
         return {**history(out), **memory(out)}
     event, digest = correction(out)

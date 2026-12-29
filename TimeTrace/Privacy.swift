@@ -103,6 +103,7 @@ final class AppPrivacyCoordinator: ObservableObject {
                      UIScene.willDeactivateNotification, UIScene.didEnterBackgroundNotification] {
             observe(name) { coordinator, scene, _ in
                 guard let scene else { return }
+                coordinator.store.cancelPreparation()
                 coordinator.deactivating.insert(ObjectIdentifier(scene))
                 for window in scene.windows { SceneWindowShield.cover(window) }
             }
@@ -115,6 +116,7 @@ final class AppPrivacyCoordinator: ObservableObject {
         observe(UIScene.didDisconnectNotification) { coordinator, scene, _ in
             guard let scene else { return }
             coordinator.deactivating.remove(ObjectIdentifier(scene))
+            coordinator.store.cancelPreparation()
             coordinator.presentedSessions.removeValue(forKey: ObjectIdentifier(scene))
             for window in scene.windows { SceneWindowShield.cover(window) }
         }

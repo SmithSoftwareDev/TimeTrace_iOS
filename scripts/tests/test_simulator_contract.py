@@ -73,10 +73,15 @@ class SimulatorContractTests(unittest.TestCase):
                     raise subprocess.CalledProcessError(1, cmd)
                 data = self.summary if kind == "summary" else self.tree
                 options["stdout"].write(json.dumps(data).encode())
-            if cmd[0] == "xcodebuild" and "test" in cmd:
+            if cmd[0] == "xcodebuild" and cmd[-1] in ("build-for-testing", "test-without-building"):
+                self.assertIn("CODE_SIGNING_REQUIRED=NO", cmd)
+                self.assertIn("SWIFT_TREAT_WARNINGS_AS_ERRORS=YES", cmd)
+                self.assertIn("platform=iOS Simulator,id=" + self.device, cmd)
                 self.assertIn("CODE_SIGNING_ALLOWED=NO", cmd)
                 self.assertIn("TimeTraceUI", cmd)
-                return SimpleNamespace(returncode=65 if fail == "build" else 0)
+                self.actions.append(cmd[-1])
+                action = "build" if cmd[-1] == "build-for-testing" else "execute"
+                return SimpleNamespace(returncode=65 if fail in (action, action + "_cleanup") else 0)
             result = ""
             if "HEAD" in cmd:
                 result = self.args.commit
@@ -100,11 +105,36 @@ class SimulatorContractTests(unittest.TestCase):
             if "delete" in cmd:
                 self.assertEqual(cmd[-1], self.device)
                 self.discarded = True
+                if fail.endswith("cleanup"):
+                    raise subprocess.CalledProcessError(1, cmd, output="PRIVATE-OUTPUT")
             return subprocess.CompletedProcess(cmd, 0, result)
         self.discarded = False
+        self.actions = []
+        for name in ("stages", "created"):
+            (self.folder / name).unlink(missing_ok=True)
         with patch.object(runner.subprocess, "run", side_effect=fake):
             with (self.folder/"log").open("w") as log:
                 return runner.run(self.args, self.folder, log)
+
+    def test_compilation_and_execution_failures_stop_before_extraction(self):
+        for event in ("build", "execute", "build_cleanup", "execute_cleanup"):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                self.simulate(event)
+            compile_only = event.startswith("build")
+            actions = ["build-for-testing"] + ([] if compile_only else ["test-without-building"])
+            self.assertEqual(self.actions, actions)
+            trace = (self.folder / "stages").read_text().splitlines()
+            self.assertEqual(trace[-2], "compilation" if compile_only else "test_execution")
+            self.assertEqual(trace[-1], "cleanup_failed" if event.endswith("cleanup") else "cleanup_passed")
+            self.assertFalse((self.folder / "summary.json").exists())
+            self.assertNotIn("PRIVATE", str(trace))
+            self.assertNotIn(self.device, str(trace))
+
+    def test_cleanup_failure_blocks_an_otherwise_valid_result(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.simulate("cleanup")
+        self.assertEqual((self.folder / "stages").read_text().splitlines()[-2:],
+                         ["validated", "cleanup_failed"])
 
     def test_verified_projection_excludes_private_fields(self):
         result = self.simulate()

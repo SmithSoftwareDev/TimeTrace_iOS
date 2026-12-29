@@ -15,6 +15,7 @@ struct ExportView: View {
     @State private var format: ExportFormat = .markdown
     @State private var share: ShareFile?
     @State private var activeFile: ShareFile?
+    @State private var preparation: Task<Void, Never>?
     @State private var error: String?
 
     init(store: LogStore, session: UUID) {
@@ -29,7 +30,7 @@ struct ExportView: View {
     }
 
     private var canInteract: Bool {
-        scenePhase == .active && !store.isSaving && !store.isLoading && store.sessionID == session &&
+        preparation == nil && scenePhase == .active && !store.isSaving && !store.isLoading && store.sessionID == session &&
             !store.protectedDataLocked && !store.loadFailed
     }
 
@@ -45,7 +46,9 @@ struct ExportView: View {
 
     var body: some View {
         let visibleEntries = entries
-        let selected = selection.liveIDs(in: visibleEntries)
+        // Reconcile on record changes. Avoid rebuilding a dense ID set
+        // every time progress, a picker or the share sheet changes.
+        let selected = selection.ids
         let allSelected = !visibleEntries.isEmpty && selected.count == visibleEntries.count
         NavigationStack {
             List {
@@ -56,6 +59,7 @@ struct ExportView: View {
                         }
                     }
                     .accessibilityIdentifier("export.format")
+                    .disabled(!canInteract || activeFile != nil)
                 }
                 Section {
                     Button(allSelected ? "Deselect all" : "Select all") {
@@ -64,7 +68,7 @@ struct ExportView: View {
                     }
                     .accessibilityIdentifier("export.all")
                     .disabled(!canInteract || visibleEntries.isEmpty || activeFile != nil)
-                    ForEach(Array(visibleEntries.reversed())) { entry in
+                    ForEach(visibleEntries.reversed()) { entry in
                         Button {
                             guard canInteract, activeFile == nil else { return }
                             selection.toggle(entry.id, in: entries)
@@ -101,7 +105,7 @@ struct ExportView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") { preparation?.cancel(); dismiss() }
                         .accessibilityIdentifier("export.done")
                         .disabled(activeFile != nil)
                 }
@@ -137,7 +141,11 @@ struct ExportView: View {
             error = nil
             dismiss()
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { preparation?.cancel() }
+        }
         .onDisappear {
+            preparation?.cancel()
             if share == nil || store.sessionID != session { finishShare() }
         }
     }
@@ -153,6 +161,10 @@ struct ExportView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if preparation != nil {
+                ProgressView("Preparing readable file…")
+                Button("Cancel preparation") { preparation?.cancel() }
+            }
             Button(action: prepareShare) {
                 Label("Share readable file", systemImage: "square.and.arrow.up")
                     .frame(maxWidth: .infinity, minHeight: 44)
@@ -168,15 +180,23 @@ struct ExportView: View {
     private func prepareShare() {
         guard canInteract, activeFile == nil else { return }
         error = nil
-        selection.reconcile(with: entries)
-        let selected = selection.liveIDs(in: entries)
+        let selected = selection.ids
         guard !selected.isEmpty else { return }
-        do {
-            let file = try store.makeExport(selected: selected, format: format, session: session)
-            activeFile = file
-            share = file
-        } catch {
-            self.error = (error as? LogError)?.localizedDescription ?? "The export could not be created. Try again."
+        preparation = Task { @MainActor [format] in
+            defer { preparation = nil }
+            do {
+                let file = try await store.prepareExport(selected: selected, format: format, session: session)
+                guard !Task.isCancelled, scenePhase == .active, store.sessionID == session,
+                      UIApplication.shared.applicationState == .active else {
+                    store.finishExport(file)
+                    return
+                }
+                activeFile = file
+                share = file
+            } catch {
+                guard !Task.isCancelled, store.sessionID == session else { return }
+                self.error = (error as? LogError)?.localizedDescription ?? "The export could not be created. Try again."
+            }
         }
     }
 

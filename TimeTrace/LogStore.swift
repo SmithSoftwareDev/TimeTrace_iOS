@@ -439,6 +439,18 @@ final class LogStore: ObservableObject {
     private let dataAvailable: @MainActor () -> Bool
     private let makeDisk: () throws -> LogDisk
     private let workerDisk: (@Sendable () throws -> LogDisk)?
+    private struct UnverifiedExport: Error {
+        let issue: LogError
+    }
+
+    private struct Prepared: Sendable {
+        let bytes: Data
+        let digest: Data
+        let revision: Data
+    }
+
+    private var preparation: Task<Prepared, Error>?
+    private var preparationRevoked = false
     private var work: Task<LogDisk.Snapshot, Error>?
     @Published private(set) var isLoading = false
     @Published private(set) var isSaving = false
@@ -446,6 +458,8 @@ final class LogStore: ObservableObject {
     private var exports: [URL: (file: ShareFile, storeDigest: Data)] = [:]
     // Failed removals are kept separately from live shares and retried.
     private var pendingExportCleanup: [URL: ShareFile] = [:]
+    typealias PublishExport = @MainActor (Data, Data, ExportFormat, (ShareFile) -> Void) throws -> ShareFile
+    private let publishExport: PublishExport
     private let removeExport: @MainActor (ShareFile) -> Bool
     private var observedUnavailable = false
 
@@ -453,9 +467,13 @@ final class LogStore: ObservableObject {
 
     init(dataAvailable: @escaping @MainActor () -> Bool = { UIApplication.shared.isProtectedDataAvailable },
          workerDisk: (@Sendable () throws -> LogDisk)? = nil,
+         publishExport: @escaping PublishExport = {
+             try ExportFiles.publish($0, digest: $1, format: $2, onCleanupFailure: $3)
+         },
          removeExport: @escaping @MainActor (ShareFile) -> Bool = { $0.cleanup() },
          makeDisk: @escaping () throws -> LogDisk = { try LogDisk.live() }) {
         self.dataAvailable = dataAvailable
+        self.publishExport = publishExport
         self.removeExport = removeExport
         self.workerDisk = workerDisk
         self.makeDisk = makeDisk
@@ -466,6 +484,8 @@ final class LogStore: ObservableObject {
     /// true. A later ordinary retry must never clear this latch.
     func protectedDataWillBecomeUnavailable() {
         if !dataAvailable() { observedUnavailable = true }
+        cancelPreparation()
+        preparation = nil
         work?.cancel()
         work = nil
         isLoading = false
@@ -515,7 +535,7 @@ final class LogStore: ObservableObject {
     private func requireAccess(session: UUID) throws {
         try requireProtectedData()
         if session != sessionID { throw LogError.staleSession }
-        guard !isSaving, !isLoading, !loadFailed, disk != nil else { throw LogError.unavailable }
+        guard preparation == nil, !isSaving, !isLoading, !loadFailed, disk != nil else { throw LogError.unavailable }
     }
 
     private func queueExportCleanup(_ file: ShareFile) {
@@ -543,6 +563,8 @@ final class LogStore: ObservableObject {
     /// Ordinary, demonstrably uncommitted writes do not invalidate drafts.
     private func invalidateForIntegrityFailure(_ issue: LogError) {
         if protectedDataLocked { return }
+        cancelPreparation()
+        preparation = nil
         disk = nil
         loadFailed = true
         loadError = issue.localizedDescription
@@ -689,6 +711,86 @@ final class LogStore: ObservableObject {
     func delete(_ id: UUID, session: UUID) throws {
         try requireAccess(session: session)
         try commit(LogChange.delete(id, expected: nil).applying(to: entries), session: session)
+    }
+
+    func cancelPreparation() {
+        // Keep the revision reserved while this session is live. Otherwise
+        // a subsequent save can race a late verification failure. Cancellation
+        // may also arrive after the worker finished but before actor reentry.
+        preparationRevoked = true
+        preparation?.cancel()
+    }
+
+    /// A worker has no file-publication authority. Cancellation, lock and
+    /// an intervening session all retire its ticket before any readable write.
+    func prepareExport(selected: Set<UUID>, format: ExportFormat, session: UUID) async throws -> ShareFile {
+        try requireAccess(session: session)
+        try Task.checkCancellation()
+        guard let workerDisk, let prior = snapshot else { throw LogError.unavailable }
+        let job = Task.detached(priority: .userInitiated) {
+            var chosen: [LogEntry] = []
+            chosen.reserveCapacity(min(selected.count, prior.records.entries.count))
+            for (index, entry) in prior.records.entries.enumerated() {
+                if index.isMultiple(of: 1024) { try Task.checkCancellation() }
+                if selected.contains(entry.id) { chosen.append(entry) }
+            }
+            guard !chosen.isEmpty else { throw LogError.emptyExport }
+            guard chosen.count == selected.count else { throw LogError.missingEntry }
+            func verify() throws -> Data {
+                do { return try workerDisk().verifyCurrent(prior) }
+                catch is CancellationError { throw CancellationError() }
+                catch { throw UnverifiedExport(issue: (error as? LogError) ?? .storageUnavailable) }
+            }
+            let revision = try verify()
+            try Task.checkCancellation()
+            let bytes = try Exporter.data(for: chosen, format: format)
+            try Task.checkCancellation()
+            let digest = SecureLogCodec.digest(bytes)
+            guard try verify() == revision else { throw UnverifiedExport(issue: .staleStore) }
+            try Task.checkCancellation()
+            return Prepared(bytes: bytes, digest: digest, revision: revision)
+        }
+        preparationRevoked = false
+        preparation = job
+        let result = await withTaskCancellationHandler {
+            await job.result
+        } onCancel: {
+            job.cancel()
+        }
+        // A confirmed integrity failure belongs to the revision, even if
+        // the sheet cancelled while the result was waiting for the actor.
+        // It must never revoke an unrelated session or newer revision.
+        if case .failure(let failure as UnverifiedExport) = result,
+           sessionID == session, snapshot?.fileDigest == prior.fileDigest {
+            try requireProtectedData()
+            invalidateForIntegrityFailure(failure.issue)
+            throw failure.issue
+        }
+        guard preparation == job else { throw LogError.staleSession }
+        preparation = nil
+        try requireAccess(session: session)
+        if preparationRevoked { throw CancellationError() }
+        try Task.checkCancellation()
+        let output = try result.get()
+        guard snapshot?.fileDigest == output.revision else { throw LogError.staleStore }
+        retryPendingExportCleanup()
+        try requireAccess(session: session)
+        try Task.checkCancellation()
+        var produced: ShareFile?
+        do {
+            let file = try publishExport(output.bytes, output.digest, format) { queueExportCleanup($0) }
+            produced = file
+            try requireAccess(session: session)
+            try Task.checkCancellation()
+            exports[file.id] = (file, output.revision)
+            return file
+        } catch {
+            if let produced { queueExportCleanup(produced) }
+            if !dataAvailable() { protectedDataWillBecomeUnavailable() }
+            retryPendingExportCleanup()
+            if protectedDataLocked { throw LogError.protectedDataLocked }
+            throw error
+        }
     }
 
     /// Sharing always uses the current authenticated record set, not a sheet's

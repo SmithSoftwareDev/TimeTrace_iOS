@@ -1910,6 +1910,263 @@ final class LogTests: XCTestCase {
         }
     }
 
+    func testBoundedCodecPreservesWireBytesAndRejectsCrossBatchSplices() throws {
+        struct Envelope: Encodable { let entries: [LogEntry]; let version: Int }
+        let message = String(repeating: "a", count: 242) + "☀️/{}],\""
+        let rows = (0..<4100).map { i in
+            LogEntry(createdAt: Date(timeIntervalSinceReferenceDate: Double(i) + 0.125), message: message)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let original = try encoder.encode(Envelope(entries: rows, version: 2))
+        XCTAssertGreaterThan(original.count, 1024 * 1024)
+        XCTAssertEqual(try LegacyLogCodec.encode(rows.reversed()), original)
+        XCTAssertEqual(try LegacyLogCodec.decode(original, allowV1: false), rows)
+        var wire = try rows.map { try encoder.encode($0) }
+        let offset = "{\"entries\":[".utf8.count + wire.prefix(2048).reduce(0) { $0 + $1.count + 1 } - 1
+        XCTAssertEqual(original[offset], 44)
+        for replacement in ["", ":", ",,", ",null,", "],[", ",[]," ] {
+            var malformed = original
+            malformed.replaceSubrange(offset...offset, with: replacement.utf8)
+            XCTAssertThrowsError(try LegacyLogCodec.decode(malformed))
+        }
+        var spaced = original
+        spaced.replaceSubrange(offset...offset, with: " ,\n ".utf8)
+        XCTAssertEqual(try LegacyLogCodec.decode(spaced), rows)
+        let escaped = String(decoding: spaced, as: UTF8.self)
+            .replacingOccurrences(of: "{\"entries\":[", with: " { \"entr\\u0069es\" : [\n")
+            .replacingOccurrences(of: "],\"version\":2}", with: "\n], \"ver\\u0073ion\" : 2 } ")
+        XCTAssertEqual(try LegacyLogCodec.decode(Data(escaped.utf8)), rows)
+        for bad in [escaped.replacingOccurrences(of: "[\n{", with: "[null,{"),
+                    escaped.replacingOccurrences(of: "\n],", with: ",null],"),
+                    escaped.replacingOccurrences(of: " : 2 } ", with: " : 1 } "),
+                    escaped.replacingOccurrences(of: " : 2 } ", with: " : 2, \"version\":2 } ")] {
+            XCTAssertNotEqual(bad, escaped)
+            XCTAssertThrowsError(try LegacyLogCodec.decode(Data(bad.utf8)))
+        }
+        wire[2048] = wire[0]
+        var duplicate = Data("{\"version\":2,\"entries\":[".utf8)
+        duplicate.append(contentsOf: wire.joined(separator: [44]))
+        duplicate.append(contentsOf: "]}".utf8)
+        XCTAssertThrowsError(try LegacyLogCodec.decode(duplicate))
+    }
+
+    func testLargeLegacyPendingMarkerReusesOriginalCanonicalPayload() throws {
+        struct Legacy: Encodable { let id: UUID; let createdAt: Date; let message: String }
+        struct Canonical: Encodable { let entries: [LogEntry]; let version: Int }
+        let rows = (0..<4200).map { i in
+            LogEntry(createdAt: Date(timeIntervalSinceReferenceDate: Double(i) - 10.75),
+                     message: String(repeating: "z", count: 226))
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let expected = try encoder.encode(Canonical(entries: rows, version: 2))
+        let legacy = try encoder.encode(rows.reversed().map {
+            Legacy(id: $0.id, createdAt: $0.createdAt, message: $0.message)
+        })
+        XCTAssertGreaterThan(legacy.count, 1024 * 1024)
+        for source in [Data("{\"version\":1,\"entries\":".utf8) + legacy + Data("}".utf8),
+                       Data("{\"entries\":".utf8) + legacy + Data(",\"version\":1}".utf8)] {
+            XCTAssertThrowsError(try LegacyLogCodec.decode(source, allowV1: false))
+            let secrets = MemoryLogSecrets()
+            let disk = temporaryDisk(secrets: secrets)
+            defer { try? FileManager.default.removeItem(at: disk.directory) }
+            try FileManager.default.createDirectory(at: disk.directory, withIntermediateDirectories: true)
+            try source.write(to: disk.file)
+            let marker = LogInitialization.legacy(SecureLogCodec.digest(source), SecureLogCodec.digest(expected))
+            try secrets.insert(marker.bytes, for: .marker)
+            XCTAssertEqual(try disk.load(), rows)
+            let key = try XCTUnwrap(secrets.items[.key])
+            XCTAssertEqual(try SecureLogCodec.open(Data(contentsOf: disk.file), key: key), expected)
+            try assertCommitted(disk)
+        }
+    }
+
+    @MainActor
+    func testWorkerExportPreservesJSONAcrossBatchAndRejectsRevisionDrift() async throws {
+        struct Record: Encodable { let message: String; let timestamp: String }
+        let slots = WorkerSlots(folder: temporaryDisk().directory)
+        defer { try? FileManager.default.removeItem(at: slots.folder) }
+        let rows = (0..<2050).map { i in
+            LogEntry(createdAt: Date(timeIntervalSinceReferenceDate: Double(i)), message: "Synthetic / ☀️ \(i)")
+        }
+        let disk = slots.disk()
+        try disk.save(rows, replacing: disk.load())
+        let store = LogStore(dataAvailable: { true }, workerDisk: { slots.disk() })
+        try await waitForWorker { !store.isLoading }
+        let session = store.sessionID
+        let selected = Set(rows.map(\.id))
+        let file = try await store.prepareExport(selected: selected, format: .json, session: session)
+        defer { store.finishExport(file) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let formatter = Timestamp.exportFormatter()
+        let expected = try encoder.encode(rows.map {
+            Record(message: $0.message, timestamp: Timestamp.export($0.timestamp, using: formatter))
+        })
+        XCTAssertEqual(try Data(contentsOf: file.url), expected)
+        XCTAssertTrue(store.canHandoffExport(file, session: session))
+        try disk.save(Array(rows.dropLast()), replacing: rows)
+        do {
+            _ = try await store.prepareExport(selected: selected, format: .text, session: session)
+            XCTFail("Shared stale data")
+        } catch {}
+        XCTAssertFalse(store.canHandoffExport(file, session: session))
+        XCTAssertFalse(store.hasRegisteredExports)
+        XCTAssertTrue(store.loadFailed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+    }
+
+    @MainActor
+    func testWorkerExportCannotPublishAcrossLockOrCancellation() async throws {
+        for cause in ["cancel", "scene", "lock"] {
+            let lock = cause == "lock"
+            let slots = WorkerSlots(folder: temporaryDisk().directory)
+            defer { try? FileManager.default.removeItem(at: slots.folder) }
+            let armed = DispatchSemaphore(value: 0)
+            let entered = DispatchSemaphore(value: 0)
+            let resume = DispatchSemaphore(value: 0)
+            let store = LogStore(dataAvailable: { true }, workerDisk: {
+                if armed.wait(timeout: .now()) == .success {
+                    entered.signal()
+                    guard resume.wait(timeout: .now() + 8) == .success else { throw LogError.unavailable }
+                }
+                return slots.disk()
+            })
+            try await waitForWorker { !store.isLoading }
+            try await change(.add("Synthetic", Date(timeIntervalSinceReferenceDate: 1)), store: store)
+            let session = store.sessionID
+            let selected = Set(store.entries.map(\.id))
+            armed.signal()
+            let pending = Task { @MainActor in
+                try await store.prepareExport(selected: selected, format: .markdown, session: session)
+            }
+            try await waitForWorker { entered.wait(timeout: .now()) == .success }
+            if lock { store.protectedDataWillBecomeUnavailable() }
+            else if cause == "scene" { store.cancelPreparation() }
+            else { pending.cancel() }
+            resume.signal()
+            do {
+                let file = try await pending.value
+                store.finishExport(file)
+                XCTFail("Late export")
+            } catch {}
+            XCTAssertFalse(store.hasRegisteredExports)
+            XCTAssertEqual(store.protectedDataLocked, lock)
+            XCTAssertEqual(store.entries.isEmpty, lock)
+            if !lock {
+                let file = try await store.prepareExport(selected: selected, format: .text, session: session)
+                XCTAssertTrue(store.canHandoffExport(file, session: session))
+                store.finishExport(file)
+            }
+        }
+    }
+
+    @MainActor
+    func testWorkerPublicationFailureLatchesMissedProtectedDataLoss() async throws {
+        let slots = WorkerSlots(folder: temporaryDisk().directory)
+        defer { try? FileManager.default.removeItem(at: slots.folder) }
+        var available = true
+        var partial: ShareFile?
+        let store = LogStore(dataAvailable: { available }, workerDisk: { slots.disk() }, publishExport: {
+            bytes, digest, format, queue in
+            let file = try ExportFiles.publish(bytes, digest: digest, format: format, onCleanupFailure: queue)
+            partial = file
+            queue(file)
+            available = false
+            throw LogError.writeFailed
+        })
+        try await waitForWorker { !store.isLoading }
+        try await change(.add("Synthetic", Date(timeIntervalSinceReferenceDate: 1)), store: store)
+        let old = store.sessionID
+        let selected = Set(store.entries.map(\.id))
+        let previous = try store.makeExport(selected: selected, format: .text, session: old)
+        do {
+            _ = try await store.prepareExport(selected: selected, format: .json, session: old)
+            XCTFail("Export after failed publication")
+        } catch LogError.protectedDataLocked {}
+        XCTAssertNotEqual(store.sessionID, old)
+        XCTAssertTrue(store.protectedDataLocked && store.entries.isEmpty)
+        XCTAssertFalse(store.hasRegisteredExports)
+        for file in [previous, try XCTUnwrap(partial)] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+        }
+    }
+
+    @MainActor
+    func testWorkerCancellationCannotDiscardKnownIntegrityFailure() async throws {
+        try await verifyCancelledFailure(scene: false)
+        try await verifyCancelledFailure(scene: true)
+    }
+
+    @MainActor
+    private func verifyCancelledFailure(scene: Bool) async throws {
+        let slots = WorkerSlots(folder: temporaryDisk().directory)
+        defer { try? FileManager.default.removeItem(at: slots.folder) }
+        let armed = DispatchSemaphore(value: 0)
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let pauseMutation = DispatchSemaphore(value: 0)
+        let resumeMutation = DispatchSemaphore(value: 0)
+        let store = LogStore(dataAvailable: { true }, workerDisk: {
+            if armed.wait(timeout: .now()) == .success {
+                entered.signal()
+                guard resume.wait(timeout: .now() + 8) == .success else { throw LogError.unavailable }
+                throw LogError.inconsistentStore
+            }
+            if pauseMutation.wait(timeout: .now()) == .success {
+                guard resumeMutation.wait(timeout: .now() + 8) == .success else { throw LogError.unavailable }
+            }
+            return slots.disk()
+        })
+        try await waitForWorker { !store.isLoading }
+        try await change(.add("Synthetic", Date(timeIntervalSinceReferenceDate: 1)), store: store)
+        let old = store.sessionID
+        let selected = Set(store.entries.map(\.id))
+        let file = try store.makeExport(selected: selected, format: .text, session: old)
+        armed.signal()
+        let pending = Task { @MainActor in
+            try await store.prepareExport(selected: selected, format: .text, session: old)
+        }
+        try await waitForWorker { entered.wait(timeout: .now()) == .success }
+        var mutation: Result<Void, Error>?
+        if scene {
+            store.cancelPreparation()
+            pauseMutation.signal()
+            store.submit(.add("Must not start", Date(timeIntervalSinceReferenceDate: 2)), session: old) {
+                mutation = $0
+            }
+            XCTAssertFalse(store.isSaving)
+        } else {
+            pending.cancel()
+        }
+        resume.signal()
+        do {
+            _ = try await pending.value
+            XCTFail("Published after cancelled integrity failure")
+        } catch LogError.inconsistentStore {}
+        resumeMutation.signal()
+        if scene {
+            try await waitForWorker { mutation != nil }
+            guard case .failure(LogError.unavailable)? = mutation else {
+                XCTFail("A cancelled verifier must keep the reservation until it rejoins")
+                XCTAssertFalse(store.isSaving)
+                store.reload()
+                XCTAssertTrue(store.isLoading)
+                return
+            }
+        }
+        XCTAssertFalse(store.isSaving)
+        XCTAssertTrue(store.loadFailed)
+        XCTAssertNotEqual(store.sessionID, old)
+        XCTAssertFalse(store.hasRegisteredExports)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+        store.reload()
+        try await waitForWorker { !store.isLoading }
+        XCTAssertFalse(store.loadFailed)
+        XCTAssertEqual(store.entries.map(\.message), ["Synthetic"])
+    }
+
     // File-backed synthetic slots allow separate disk instances in a worker
     // test. No contact with an installed app or the user's Keychain.
     private struct WorkerSlots: LogSecrets, Sendable {

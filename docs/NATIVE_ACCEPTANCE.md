@@ -32,9 +32,9 @@ pins before an authorized dispatch. It requires no signing credentials.
 
 - Check the [21 original identities](../scripts/baseline-tests.txt) against
   recursive Swift source discovery. All additions are also required.
-- Require all 99 unit and integration methods. Retain all 95 prior cases
-  including the original 63. The new cases cover midnight rollback, stale
-  edits and deletes, worker cancellation and a late session result.
+- Require all 105 unit and integration methods. Retain all 99 prior cases
+  including the original 63. The newest cases cover batched migration, cross-batch
+  corruption, export revision drift, lock and cancellation.
   Earlier evidence with fewer methods is incomplete for this revision.
   Record the clean source commit and tree with each native run.
 - Require successful xcodebuild and both xcresulttool commands. Verify one
@@ -174,11 +174,19 @@ in-memory secrets. Test Keychain behavior independently on the native API.
 
 ### Live workload acceptance
 
-The synchronous test interface measures the underlying work. Live opens and
-mutations now use a worker. In a separate, disposable native run, profile
+The synchronous test interface measures the underlying work. Live opens,
+mutations and export preparation use workers. Final protected file creation
+and the last authenticated handoff check still run on the main actor. In a separate, disposable native run, profile
 main-thread scheduling, launch, privacy notifications and memory while
 migrating and editing a dense history near the serialized limit. Verify the
 correct record after process interruption and after lock during a pending
 change. Include a large PDF and verify handoff timing. Do not infer these
 results from the synchronous test attachment. Treat any unsupported
 result metadata, missing attachment or unavailable runtime as a blocker.
+
+For the isolated simulator driver, require a successful build-for-testing
+before test-without-building on the same destination. Keep its stage journal
+and simulator receipt private. A stage label is diagnostic only. Neither an
+exit code nor a complete journal alone establishes test or cleanup success.
+Require matching raw summary, tree, attachment and source checks. Record
+primary failures separately from simulator deletion and scratch cleanup.
