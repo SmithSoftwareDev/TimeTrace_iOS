@@ -10,7 +10,7 @@ import re
 import stat
 import uuid
 
-from ci_gate import parse_evidence, read_evidence
+from ci_gate import parse_evidence, read_evidence, verify_method_urls
 from ui_gate import require
 
 OPERATIONS = {"reopen", "calendar", "saveOne", "editOne", "deleteOne", "selected10", "handoff10"}
@@ -39,7 +39,15 @@ def attachment(folder, title, test=TIMING):
                 require(label in (title, title + ".json"), "Unexpected attachment name")
                 require(item["testIdentifier"] in (test, target + "/" + test),
                         "Timing attached to wrong test")
-                if "testIdentifierURL" in item:
+                if test == TIMING:
+                    identity = target + "/" + TIMING
+                    verify_method_urls(item, identity[:-2])
+                    require(item.get("targetName", target) == target and
+                            item.get("testName", TIMING.split("/")[1]) == TIMING.split("/")[1] and
+                            all(item.get(k, TIMING) in (TIMING, TIMING[:-2], identity, identity[:-2])
+                                for k in ("nodeIdentifier", "testIdentifierString")),
+                            "Conflicting measurement aliases")
+                elif "testIdentifierURL" in item:
                     projects = ("TimeTrace", "TimeTraceUI") if test == FILES else ("TimeTrace",)
                     require(item["testIdentifierURL"] in
                             ["test://com.apple.xcode/" + project + "/" + target + "/" + test

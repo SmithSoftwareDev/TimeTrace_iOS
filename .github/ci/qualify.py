@@ -201,7 +201,7 @@ def validate_host():
     env = os.environ
     require(env.get("GITHUB_REPOSITORY") == "SmithSoftwareDev/TimeTrace_iOS"
             and env.get("GITHUB_REPOSITORY_ID") == "1503017113"
-            and env.get("GITHUB_REF") == "refs/heads/ci/d-pre-native-r5"
+            and env.get("GITHUB_REF") == "refs/heads/ci/d-pre-native-r6"
             and env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_RUN_ATTEMPT") == "1"
             and env.get("TIMETRACE_RUNNER_ENVIRONMENT") == "github-hosted"
             and env.get("RUNNER_OS") == "macOS" and sys.platform == "darwin", "Wrong host")
@@ -315,9 +315,121 @@ def measurements(supplemental, directory):
     return clean
 
 
+def replay_unit(reader, data, summary, tree, created, runtime):
+    """Bind the original bytes and independently replay the pinned application gate.
+
+    The frozen gate requires () on primary case URLs. Project only that field
+    on a private parsed copy. Never substitute its hash for the raw receipt.
+    """
+    from failure_evidence import LIMIT, small_bytes
+    raw = [small_bytes(path, LIMIT) for path in (summary, tree)]
+    hashes = [hashlib.sha256(part).hexdigest() for part in raw]
+    require(data["raw_sha256"] == hashes, "Unbound raw evidence")
+    report = reader.parse_evidence(raw[1])
+    expected = reader.expected_tests(SOURCE / "Tests")
+    require(len(expected) == 105 and hashlib.sha256(
+        ("\n".join(sorted(expected)) + "\n").encode()).hexdigest() == INVENTORY["unit"],
+        "Unverified application inventory")
+    plan, = report["testNodes"]
+    bundle, = plan["children"]
+    seen = set()
+    changed = False
+    for group in bundle["children"]:
+        for case in group["children"]:
+            name = case["name"]
+            require(type(name) is str and name.endswith("()"), "Invalid case")
+            key = "TimeTraceTests/" + group["name"] + "/" + name[:-2]
+            require(key in expected and key not in seen, "Unbound case")
+            seen.add(key)
+            bare = "test://com.apple.xcode/TimeTrace/" + key
+            require(case["nodeIdentifierURL"] in (bare, bare + "()") and
+                    case.get("testIdentifierURL", bare) in (bare, bare + "()"),
+                    "Unbound method URL")
+            if case["nodeIdentifierURL"] == bare:
+                case["nodeIdentifierURL"] = bare + "()"
+                changed = True
+    require(seen == set(expected), "Missing unit evidence")
+
+    def inspect(path, digest):
+        observed = reader.inspect_results(summary, path, "unit", created, runtime, data["model"])
+        require(observed["raw_sha256"] == [hashes[0], digest] and
+                all(data[k] == observed[k] for k in ("target", "summary", "results")),
+                "Contradictory replay")
+        require(set(observed) == {"target", "summary", "results", "raw_sha256"},
+                "Unexpected replay fields")
+
+    if not changed:
+        inspect(tree, hashes[1])
+        return
+    encoded = json.dumps(report, separators=(",", ":"), allow_nan=False).encode()
+    require(reader.parse_evidence(encoded) == report, "Ambiguous replay encoding")
+    with tempfile.TemporaryDirectory(dir=tree.parent) as folder:
+        view = Path(folder) / "unit.json"
+        with view.open("xb") as output:
+            output.write(encoded)
+        inspect(view, hashlib.sha256(encoded).hexdigest())
+
+
+def replay_measurements(reader, folder):
+    """Replay the two required unit attachments with the same URL-only rule."""
+    evidence = reader.native_evidence
+    require(folder.is_dir() and not folder.is_symlink(), "Invalid export folder")
+    manifest = evidence.regular(folder / "manifest.json", 4_000_000)
+    original = manifest.read_bytes()
+    rows = reader.parse_evidence(original)
+    require(type(rows) is list, "Invalid measurement manifest")
+    identity = "TimeTraceTests/" + evidence.TIMING
+    uri = "test://com.apple.xcode/TimeTrace/" + identity
+    needed = []
+    changed = False
+    for item in rows:
+        for detail in item["attachments"]:
+            if not detail.get("suggestedHumanReadableName", "").startswith(
+                    ("TimeTraceHistoryMilliseconds", "TimeTraceHistoryPeakRSSBytes")):
+                continue
+            method = evidence.TIMING.split("/")[1]
+            require(item["testIdentifier"] in (evidence.TIMING, identity) and
+                    item.get("targetName", "TimeTraceTests") == "TimeTraceTests" and
+                    item.get("testName", method) == method and
+                    all(item.get(k, identity) in (identity, identity[:-2], evidence.TIMING, evidence.TIMING[:-2])
+                        for k in ("nodeIdentifier", "testIdentifierString")),
+                    "Unbound measurement test")
+            for field in ("testIdentifierURL", "nodeIdentifierURL"):
+                if field in item:
+                    require(item[field] in (uri, uri[:-2]), "Unbound measurement URL")
+            if item.get("testIdentifierURL") == uri[:-2]:
+                item["testIdentifierURL"] = uri
+                changed = True
+            name = detail["exportedFileName"]
+            require(re.fullmatch(r"[A-Za-z0-9_.-]{1,240}", name) and not name.startswith(".")
+                    and name != "manifest.json" and name not in needed and len(needed) < 2,
+                    "Invalid measurement filename")
+            needed.append(name)
+    require(len(needed) == 2, "Incomplete measurements")
+
+    def inspect(path):
+        return {**evidence.history(path), **evidence.memory(path)}
+
+    if not changed:
+        return inspect(folder)
+    with tempfile.TemporaryDirectory(dir=folder.parent) as temp:
+        view = Path(temp)
+        encoded = json.dumps(rows, separators=(",", ":"), allow_nan=False).encode()
+        require(reader.parse_evidence(encoded) == rows, "Ambiguous measurement encoding")
+        (view / "manifest.json").write_bytes(encoded)
+        for name in needed:
+            data = evidence.regular(folder / name, 8192).read_bytes()
+            with (view / name).open("xb") as output:
+                output.write(data)
+        result = inspect(view)
+        require(evidence.regular(manifest, 4_000_000).read_bytes() == original,
+                "Changed measurement manifest")
+        return result
+
+
 def reconcile(data, directory, suite, runtime):
-    # Replay the pinned reader over the original bytes in this process. Hash
-    # agreement alone cannot establish that the raw files contain passing tests.
+    # Always run the application reader, including on the compatible unit view.
+    # The controller also checks both original unit exports after replay.
     scripts = (SOURCE / "scripts").resolve()
     sys.path.insert(0, str(scripts))
     try:
@@ -328,15 +440,19 @@ def reconcile(data, directory, suite, runtime):
         # This receipt is created before boot by simctl create. Do not
         # use the result's own device identifier as its expected identity.
         created = private_file(directory / "created", 36).decode("ascii")
-        observed = reader.inspect_results(summary, tree, suite, created, runtime, data["model"])
-        require(data["platform"] == "iOS Simulator" and
-                all(data[k] == v for k, v in observed.items()), "Contradictory native evidence")
+        require(data["platform"] == "iOS Simulator", "Unexpected platform")
         if suite == "unit":
+            require(Path(reader.verify_results.__code__.co_filename).resolve() == scripts / "ci_gate.py" and
+                    Path(reader.native_evidence.__file__).resolve() == scripts / "native_evidence.py",
+                    "Unverified application gate")
+            replay_unit(reader, data, summary, tree, created, runtime)
             folder = directory / "attachments"
-            expected = {**reader.native_evidence.history(folder), **reader.native_evidence.memory(folder)}
+            expected = replay_measurements(reader, folder)
             require(json.dumps(data["supplemental"], sort_keys=True) == json.dumps(expected, sort_keys=True),
                     "Unbound attachments")
         else:
+            observed = reader.inspect_results(summary, tree, suite, created, runtime, data["model"])
+            require(all(data[k] == v for k, v in observed.items()), "Contradictory native evidence")
             packet = data["supplemental"]
             require(isinstance(packet, dict) and set(packet) == {"local_files_sha256", "correction_sha256"},
                     "Missing UI provenance")

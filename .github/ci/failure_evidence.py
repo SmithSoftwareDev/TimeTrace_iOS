@@ -166,8 +166,7 @@ def failed_identity(issue, expected):
     check(len(parts) == 3 and identity in expected)
     method = parts[2] + "()"
     check(issue.get("testName", method) in (method, parts[2], parts[1] + "." + method, parts[1] + "/" + method))
-    if "testIdentifierURL" in issue:
-        check(issue["testIdentifierURL"] == "test://com.apple.xcode/TimeTrace/" + identity + "()")
+    contract()[0].verify_method_urls(issue, identity)
     return identity
 
 
@@ -217,7 +216,7 @@ def observed_cases(root, gate, expected):
             identity = prefix + "/" + case["name"].removesuffix("()")
             check(identity in expected and identity not in cases and case["name"].endswith("()"))
             check(case["nodeIdentifier"].removesuffix("()") in (identity, identity.split("/", 1)[1]))
-            gate.verify_unit_url(case, identity + "()", required=True)
+            gate.verify_method_urls(case, identity, primary=True)
             details = case.get("children", [])
             check(type(details) is list and len(details) <= 32)
             for detail in details:
@@ -227,9 +226,7 @@ def observed_cases(root, gate, expected):
                 for key in ("nodeIdentifier", "testIdentifierString"):
                     if key in detail:
                         check(detail[key].removesuffix("()") in (identity, identity.split("/", 1)[1]))
-                for key in ("nodeIdentifierURL", "testIdentifierURL"):
-                    if key in detail:
-                        check(detail[key] == case["nodeIdentifierURL"])
+                gate.verify_method_urls(detail, identity)
                 check(detail.get("testName", case["name"]) == case["name"])
             cases[identity] = case["result"]
     return cases
@@ -260,9 +257,11 @@ def reconcile(command, summary, tree, created):
         issues = summary["testFailures"]
         check(type(issues) is list and 0 < len(issues) <= 420)
         check(all(type(row) is dict and row.get("targetName") == TARGET for row in issues))
-        for key in FIELDS + ("testFailures", "result"):
+        for key in FIELDS + ("result",):
             if key in dest:
                 check(json.dumps(dest[key], sort_keys=True) == json.dumps(summary[key], sort_keys=True))
+        if "testFailures" in dest:
+            check(td.same_issues(dest["testFailures"], issues, expected))
         markers = {reported_kind(issue) for issue in issues}
         marker = next(iter(markers)) if len(markers) == 1 else "multiple"
         if not total:
@@ -336,7 +335,10 @@ def inspect_exports(directory, *, replay_hashes=None):
         if "osBuildNumber" in other and "osBuildNumber" in device:
             check(other["osBuildNumber"] == device["osBuildNumber"])
     try:
-        gate.verify_results(tree, expected)
+        if replay_hashes is None:
+            gate.verify_unit_run(summary, tree, expected)
+        else:
+            gate.verify_results(tree, expected)
     except (ValueError, TypeError, KeyError, AttributeError, IndexError):
         # On the rejection path, reproduce the gate before projecting reasons.
         if replay_hashes is not None:

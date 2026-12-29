@@ -220,6 +220,18 @@ def verify_unit_url(node, suffix, *, required=False):
             raise ValueError("Conflicting or missing unit test URL")
 
 
+def verify_method_urls(node, identity, *, primary=False):
+    # Call only with a method independently bound to the unit inventory.
+    # Container URLs and the UI contract do not have alternate spellings.
+    if not IDENTITY.fullmatch(identity):
+        raise ValueError("Invalid unit test identity")
+    bare = "test://com.apple.xcode/TimeTrace/" + identity
+    for field in ("nodeIdentifierURL", "testIdentifierURL"):
+        if field in node or (primary and field == "nodeIdentifierURL"):
+            if node.get(field) not in (bare, bare + "()"):
+                raise ValueError("Conflicting or missing unit method URL")
+
+
 def verify_plan(plan, name):
     # Some reports omit plan identifiers. A supplied one must agree with
     # the only reviewed plan. Unknown shapes require native schema review.
@@ -286,17 +298,45 @@ def verify_results(result, expected):
                 raise ValueError("Unexpected or duplicate test identity")
             if case.get("name") != parts[2] + "()":
                 raise ValueError("Conflicting or missing case name")
-            verify_unit_url(case, identity + "()", required=True)
+            verify_method_urls(case, identity, primary=True)
             observed.add(identity)
     if observed != expected:
         raise ValueError("Incomplete test run")
     return len(observed)
 
 
+def verify_unit_run(summary, result, expected):
+    """Require all supplied unit aliases and totals to agree before reporting success."""
+    verify_summary(summary, len(expected))
+    count = verify_results(result, expected)
+    dest = summary.get("devicesAndConfigurations", [{}])[0]
+    for view in (summary, dest, result):
+        if view.get("targetName", TARGET) != TARGET:
+            raise ValueError("Conflicting unit target")
+    for field in ("result", "totalTestCount", "passedTests", "failedTests",
+                  "skippedTests", "expectedFailures", "testFailures"):
+        if field in result and (type(result[field]) is not type(summary[field])
+                                or result[field] != summary[field]):
+            raise ValueError("Conflicting unit outcome")
+    plan = result["testNodes"][0]
+    bundle = plan["children"][0]
+    for group in (plan, bundle, *bundle["children"]):
+        if (group.get("targetName", TARGET) != TARGET or
+                any(field in group for field in ("testIdentifierString", "testName", "testIdentifierURL"))):
+            raise ValueError("Conflicting unit ancestry")
+    for suite in bundle["children"]:
+        for case in suite["children"]:
+            relative = suite["name"] + "/" + case["name"][:-2]
+            alias = case.get("testIdentifierString", relative)
+            if (case.get("targetName", TARGET) != TARGET or case.get("testName", case["name"]) != case["name"]
+                    or type(alias) is not str or alias.removesuffix("()") not in (relative, TARGET + "/" + relative)):
+                raise ValueError("Conflicting unit alias")
+    return count
+
+
 def validate_run(summary_path, tree_path, directory):
     expected = expected_tests(directory)
-    verify_summary(read_evidence(summary_path), len(expected))
-    count = verify_results(read_evidence(tree_path), expected)
+    count = verify_unit_run(read_evidence(summary_path), read_evidence(tree_path), expected)
     # Construct an allowlisted report. Never copy strings from native tool output.
     return {"target": TARGET, "platform": "iOS Simulator", "passed": count,
             "tests": sorted(expected)}

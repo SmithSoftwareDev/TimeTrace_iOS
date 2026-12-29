@@ -106,6 +106,36 @@ def target_conflicts(summary, destination, tree):
             yield field, mismatch(row["targetName"], "conflict")
 
 
+def method_url(value, key):
+    # key comes from the independent case name or issue identifier, never the URL.
+    return value in (BASE + key, BASE + key + "()")
+
+
+def same_issues(view, issues, expected):
+    """Retain exact ordered JSON agreement except for proven method URLs."""
+    if type(view) is not list or len(view) != len(issues):
+        return False
+    for row, issue in zip(view, issues):
+        if type(row) is not dict or set(row) != set(issue):
+            return False
+        copy = dict(row)
+        for field in ("testIdentifierURL", "nodeIdentifierURL"):
+            if field not in row or row[field] == issue[field]:
+                continue
+            name = issue.get("testIdentifierString")
+            if type(name) is not str:
+                return False
+            key = name.removesuffix("()")
+            if key.count("/") == 1:
+                key = TARGET + "/" + key
+            if key not in expected or not method_url(row[field], key) or not method_url(issue[field], key):
+                return False
+            copy[field] = issue[field]
+        if json.dumps(copy, sort_keys=True) != json.dumps(issue, sort_keys=True):
+            return False
+    return True
+
+
 def examine(tree, expected, counts, issues, *, outcome, summary, destination):
     """Compare leaf status totals and issue keys separately from structural checks.
 
@@ -153,6 +183,11 @@ def examine(tree, expected, counts, issues, *, outcome, summary, destination):
         if (required or key in node) and value != BASE + suffix:
             flag(field, url_reason(value, suffix, expected))
 
+    def case_url(node, field, key, label, required=False):
+        value = node.get(field, ABSENT)
+        if (required or field in node) and not method_url(value, key):
+            flag(label, url_reason(value, key + "()", expected))
+
     def identity(node, key, canonical, field, required=False):
         if not required and key not in node:
             return
@@ -197,7 +232,7 @@ def examine(tree, expected, counts, issues, *, outcome, summary, destination):
     def aliases(node, level, key):
         literal(node, "targetName", (TARGET,), level + "_target", True)
         identity(node, "testIdentifierString", key, level + "_test_id")
-        url(node, "testIdentifierURL", key + "()", level + "_test_url")
+        case_url(node, "testIdentifierURL", key, level + "_test_url")
         literal(node, "testName", (key.split("/")[-1] + "()",), level + "_test_name", True)
 
     def leaf(node, suite):
@@ -231,7 +266,7 @@ def examine(tree, expected, counts, issues, *, outcome, summary, destination):
             if status == "Failed":
                 failed.add(key)
             identity(node, "nodeIdentifier", key, "case_id", True)
-            url(node, "nodeIdentifierURL", key + "()", "case_url", True)
+            case_url(node, "nodeIdentifierURL", key, "case_url", True)
             aliases(node, "case", key)
         details = vector(node.get("children", []), "case_details", 32)
         for detail in details or ():
@@ -248,7 +283,7 @@ def examine(tree, expected, counts, issues, *, outcome, summary, destination):
                 flag("detail_children", "unexpected" if type(detail["children"]) is list else "type")
             if key is not None:
                 identity(detail, "nodeIdentifier", key, "detail_id")
-                url(detail, "nodeIdentifierURL", key + "()", "detail_url")
+                case_url(detail, "nodeIdentifierURL", key, "detail_url")
                 aliases(detail, "detail", key)
 
     def walk():
@@ -313,7 +348,7 @@ def examine(tree, expected, counts, issues, *, outcome, summary, destination):
     for key, value in zip(fields, counts + (0,)):
         if key in tree and (type(tree[key]) is not int or tree[key] != value):
             flag("view_counts", "conflict")
-    if "testFailures" in tree and json.dumps(tree["testFailures"], sort_keys=True) != json.dumps(issues, sort_keys=True):
+    if "testFailures" in tree and not same_issues(tree["testFailures"], issues, expected):
         flag("view_failures", "conflict")
     walk()
     tally = "unavailable"
@@ -339,9 +374,9 @@ def examine(tree, expected, counts, issues, *, outcome, summary, destination):
         method = bare + "()"
         literal(issue, "testName", (method, bare, suite + "." + method, suite + "/" + method),
                 "issue_test_name", True)
-        url(issue, "testIdentifierURL", key + "()", "issue_test_url")
+        case_url(issue, "testIdentifierURL", key, "issue_test_url")
         identity(issue, "nodeIdentifier", key, "issue_id")
-        url(issue, "nodeIdentifierURL", key + "()", "issue_url")
+        case_url(issue, "nodeIdentifierURL", key, "issue_url")
         if issue.get("result", "Failed") != "Failed":
             flag("issue_result", result_reason(issue["result"]))
     relation = "none" if not issues else "unavailable"

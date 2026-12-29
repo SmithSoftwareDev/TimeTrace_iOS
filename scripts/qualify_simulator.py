@@ -16,7 +16,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 import native_evidence
-from ci_gate import parse_evidence, verify_results, verify_summary, expected_tests
+from ci_gate import parse_evidence, verify_unit_run, expected_tests
 from ui_gate import expected_ui, validate_ui, require
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,8 +95,7 @@ def inspect_results(summary_path, tree_path, mode, udid, runtime, model=None, os
     else:
         require(mode == "unit", "Unknown suite")
         required = expected_tests(ROOT / "Tests")
-        verify_summary(summary, len(required))
-        require(verify_results(tree, required) == len(required) == 105, "Unit count mismatch")
+        require(verify_unit_run(summary, tree, required) == len(required) == 105, "Unit count mismatch")
         names = sorted(required)
         target = "TimeTraceTests"
     counts = {k: summary[k] for k in ("result", "totalTestCount", "passedTests", "failedTests",

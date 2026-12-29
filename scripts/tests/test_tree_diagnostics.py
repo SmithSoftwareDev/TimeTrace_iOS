@@ -150,10 +150,10 @@ class StructuralTests(unittest.TestCase):
         s, t = views()
         p, _, suite, case, detail, issue = nodes(s, t)
         p.pop("name")
-        case["nodeIdentifierURL"] = case["nodeIdentifierURL"][:-2]
+        case["nodeIdentifierURL"] += "()"
         detail["nodeType"] = "Test Activity"
         out = self.rejected(s, t)
-        self.assertEqual(out["checks"], [["plan_name", "absent"], ["case_url", "no_parentheses"],
+        self.assertEqual(out["checks"], [["plan_name", "absent"], ["case_url", "parentheses"],
                                          ["detail_kind", "test_activity"]])
         self.assertEqual((out["status_tally"], out["issue_keys"]), ("equal", "equal"))
         s.update(totalTestCount=104, passedTests=103)
