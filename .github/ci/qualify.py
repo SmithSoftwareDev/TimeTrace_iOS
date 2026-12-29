@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""One CI-only qualification cell. Only validated aggregate data may leave the runner."""
+"""One isolated qualification cell. Publish only the allowlisted summary or
+blocked status. On a failed test command the latter can include categories,
+counts and up to three failed identities from the pinned public inventory."""
 import hashlib
 import json
 import os
@@ -52,16 +54,25 @@ class Status:
         self.scratch = "not_started"
         self.recovery = "not_attempted"
         self.outcome = "failed"
+        self.failure = None
 
     def blocked(self):
         def fixed(value, choices):
             return value if type(value) is str and value in choices else "unknown"
 
-        return dict(result="blocked", stage=fixed(self.stage, PHASES + OUTER + FINISH[2:4]),
+        report = dict(result="blocked", stage=fixed(self.stage, PHASES + OUTER + FINISH[2:4]),
                     outcome=fixed(self.outcome, ("failed", "interrupted", "timeout")),
                     simulator_cleanup=fixed(self.simulator, ("not_started", "passed", "failed")),
                     scratch_cleanup=fixed(self.scratch, ("not_started", "passed", "failed")),
                     recovery=fixed(self.recovery, ("not_attempted", "passed", "failed")))
+
+        if report["stage"] == "test_execution" and report["outcome"] == "failed" and self.failure is not None:
+            try:
+                from failure_evidence import public
+                report["test_failure"] = public(self.failure)
+            except Exception:
+                pass
+        return report
 
 
 def private_file(path, limit):
@@ -86,6 +97,12 @@ def journal(directory, config, success):
 
     if success:
         require(matches(path + FINISH), "Unverified stage order")
+        try:
+            (directory / "test-command").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("Contradictory command status")
         return "complete", "passed"
     for index, label in enumerate(path):
         prefix = path[:index + 1]
@@ -140,6 +157,15 @@ def invoke(invocation, out, config, model, runtime, command, log, state):
             state.outcome = "interrupted"
         state.stage = "stage_evidence"
         state.stage, state.simulator = journal(directory, config, False)
+        # The failed child has already attempted disposal. Never run the pass
+        # validator on this path. Do not inspect a potentially still-live writer.
+        if (state.stage == "test_execution" and state.outcome == "failed" and
+                config == "Debug" and (model, runtime) == ("iPhone-15", REQUIRED_SDK)):
+            try:
+                from failure_evidence import inspect_failure
+                state.failure = inspect_failure(directory, cleanup_recorded=state.simulator in ("passed", "failed"))
+            except Exception:
+                pass
         raise
     finally:
         if state.simulator in ("unknown", "failed") and (directory / "created").exists():
@@ -154,7 +180,7 @@ def validate_host():
     env = os.environ
     require(env.get("GITHUB_REPOSITORY") == "SmithSoftwareDev/TimeTrace_iOS"
             and env.get("GITHUB_REPOSITORY_ID") == "1503017113"
-            and env.get("GITHUB_REF") == "refs/heads/ci/d-pre-native-fresh"
+            and env.get("GITHUB_REF") == "refs/heads/ci/d-pre-native-r4"
             and env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_RUN_ATTEMPT") == "1"
             and env.get("TIMETRACE_RUNNER_ENVIRONMENT") == "github-hosted"
             and env.get("RUNNER_OS") == "macOS" and sys.platform == "darwin", "Wrong host")
@@ -388,7 +414,10 @@ def qualify(cell, folder, log, state=None):
                     for d in models) == 1, "Missing or ambiguous phone model")
         args = dict(commit=COMMIT, tree=TREE, suite=suite, model=model, runtime=runtime,
                     appearance=theme, configuration=config)
-        invocation = [sys.executable, "-B", "scripts/qualify_simulator.py", "--output", str(out)]
+        driver = str(HERE.parents[1] / "scripts/qualify_simulator.py") if cell == CELL else "scripts/qualify_simulator.py"
+        invocation = [sys.executable, "-B", driver, "--output", str(out)]
+        if cell == CELL:
+            invocation.append("--reviewed-source")
         for key, value in args.items():
             invocation.extend(["--" + key, value])
         result = invoke(invocation, out, config, model, runtime, command, log, state)

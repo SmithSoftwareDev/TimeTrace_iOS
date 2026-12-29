@@ -286,12 +286,35 @@ def run(args, private, log):
         require(type(compiled) is int and compiled == 0, "Native compilation command failed")
         stage("test_execution")
         started = time.time()
-        remaining = deadline - time.monotonic()
-        require(remaining > 0, "No execution budget")
-        status = subprocess.run(build + ["-resultBundlePath", str(result), "test-without-building"],
-                                cwd=ROOT, stdout=log, stderr=log, timeout=remaining).returncode
-        finished = time.time()
-        require(type(status) is int and status == 0, "Native test command failed")
+        # The failure marker is local to this run and never contains a message,
+        # path, exit code supplied as text, or test output. Failure to write it
+        # cannot change either the primary exception or the cleanup sequence.
+        outcome = "unknown"
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                outcome = "no_budget"
+            require(remaining > 0, "No execution budget")
+            try:
+                status = subprocess.run(build + ["-resultBundlePath", str(result), "test-without-building"],
+                                        cwd=ROOT, stdout=log, stderr=log, timeout=remaining).returncode
+            except subprocess.TimeoutExpired:
+                outcome = "command_timeout"
+                raise
+            except OSError:
+                outcome = "invocation_error"
+                raise
+            finished = time.time()
+            if type(status) is int and status:
+                outcome = "signal" if status < 0 else ("exit_65" if status == 65 else "nonzero")
+            require(type(status) is int and status == 0, "Native test command failed")
+        except Exception:
+            try:
+                with (private / "test-command").open("x", encoding="ascii") as marker:
+                    marker.write(outcome)
+            except Exception:
+                pass
+            raise
         paths = []
         for category, label in (("summary", "summary_export"), ("tests", "tree_export")):
             stage(label)
@@ -339,13 +362,22 @@ def run(args, private, log):
 
 
 def main():
+    global ROOT
     parser = argparse.ArgumentParser()
     for name in ("commit", "tree", "model", "runtime", "output"):
         parser.add_argument("--"+name, required=True)
     parser.add_argument("--suite", choices=["unit", "ui"], required=True)
     parser.add_argument("--configuration", choices=["Debug", "Release"], required=True)
     parser.add_argument("--appearance", choices=["light", "dark"], required=True)
+    parser.add_argument("--reviewed-source", action="store_true")
     args = parser.parse_args()
+    if args.reviewed_source:
+        # The updated CI driver lives in the harness. Build only the sibling
+        # checkout, whose commit, tree and clean state are independently pinned.
+        source = ROOT.parent / "source"
+        if ROOT.name != "harness" or Path.cwd() != source or source.resolve() != source:
+            return 2
+        ROOT = source
     os.umask(0o077)
     out = Path(args.output).resolve()
     if sys.platform != "darwin" or out == ROOT or ROOT in out.parents:
