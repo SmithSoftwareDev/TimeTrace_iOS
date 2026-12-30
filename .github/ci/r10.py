@@ -20,14 +20,26 @@ import qualify as q
 import r10_evidence as ev
 from r10_evidence import require
 sys.path.insert(0, str(q.HERE.parents[1] / "scripts"))
-from qualify_simulator import runtime_id
+from ci_gate import parse_evidence
+from qualify_simulator import runtime_id, version
 
 COMMIT = "15d0040aa005d4f867063d38c4819b638952219c"
 TREE = "1e95a035880e0d3c1951ff8aab2694f2f97ff5e2"
-REF = "refs/heads/ci/d-pre-native-r10"
+REF = "refs/heads/ci/d-pre-native-r11"
 MODEL = "com.apple.CoreSimulator.SimDeviceType.iPhone-15"
 SILENT = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-STAGES = ("host", "checkout", "scratch", "toolchain", "runtime", "creation", "boot", "appearance",
+IOS = "com.apple.CoreSimulator.SimRuntime.iOS-"
+ENUMERATION = ("timeout", "nonzero", "invocation_error")
+DISCOVERY = {
+    "runtime_enumeration": ENUMERATION,
+    "runtime_parsing": ("malformed_inventory",),
+    "runtime_validation": ("runtime_unavailable", "runtime_ambiguous", "identity_inconsistent", "malformed_inventory"),
+    "device_type_enumeration": ENUMERATION,
+    "device_type_parsing": ("malformed_inventory",),
+    "device_type_validation": ("device_type_missing", "device_type_ambiguous", "device_type_unavailable",
+                               "identity_inconsistent"),
+}
+STAGES = ("host", "checkout", "scratch", "toolchain", *DISCOVERY, "creation", "boot", "appearance",
           "compilation", "test_execution", "evidence", "postcheck", "complete")
 COMMANDS = ("not_run", "invocation_error", "timeout", "signal", "exit_65", "nonzero", "exit_0")
 
@@ -54,9 +66,10 @@ def checkout():
     require(frozenset(gate.expected_tests(q.SOURCE / "Tests")) == inventory)
 
 
-def command(*args, timeout=30):
-    return subprocess.check_output(args, cwd=q.SOURCE, text=True, stdin=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, timeout=timeout).strip()
+def command(*args, timeout=30, inventory=False):
+    value = subprocess.check_output(args, cwd=q.SOURCE, text=True, stdin=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=timeout)
+    return value if inventory else value.strip()
 
 
 def canonical_uuid(value):
@@ -118,16 +131,17 @@ def workload(folder, device, build, state):
             "-parallel-testing-enabled", "NO", "SWIFT_TREAT_WARNINGS_AS_ERRORS=YES",
             "GCC_TREAT_WARNINGS_AS_ERRORS=YES", "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
             "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) TIMETRACE_R10"]
-    deadline = time.monotonic() + 1200
+    deadline = state["work_deadline"]
     subprocess.run(base + ["build-for-testing"], check=True, timeout=remaining(deadline), cwd=q.SOURCE, **SILENT)
     state["stage"] = "test_execution"
     bundle = folder / "pair.xcresult"
     require(not os.path.lexists(bundle))
     filters = ["-only-testing:" + identity for identity in sorted(ev.PAIR)]
     args = base + filters + ["-resultBundlePath", str(bundle), "test-without-building"]
+    budget = remaining(deadline)
     started = time.time_ns()
     try:
-        code = subprocess.run(args, timeout=remaining(deadline), cwd=q.SOURCE, **SILENT).returncode
+        code = subprocess.run(args, timeout=budget, cwd=q.SOURCE, **SILENT).returncode
     except (TimeoutError, subprocess.TimeoutExpired):
         state["command"] = "timeout"
         raise
@@ -147,15 +161,98 @@ def workload(folder, device, build, state):
     state["stage"] = "complete"
 
 
+def blocked(state, reason):
+    state["reason"] = reason
+    raise ValueError("Discovery blocked")
+
+
+def inventory(state, stage, key, timeout):
+    state["stage"] = stage + "_enumeration"
+    try:
+        raw = command("xcrun", "simctl", "list", key, "-j", timeout=timeout, inventory=True)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        blocked(state, "timeout")
+    except subprocess.CalledProcessError:
+        blocked(state, "nonzero")
+    except OSError:
+        blocked(state, "invocation_error")
+    except UnicodeError:
+        state["stage"] = stage + "_parsing"
+        blocked(state, "malformed_inventory")
+
+    state["stage"] = stage + "_parsing"
+    try:
+        require(type(raw) is str and len(raw) <= 4 * 1024**2)
+        data = parse_evidence(raw.encode("utf-8"))
+        json.dumps(data, allow_nan=False)
+        rows = data[key]
+        require(type(rows) is list and len(rows) <= 4096)
+        for row in rows:
+            ident = row["identifier"]
+            require(type(ident) is str and ident.isprintable() and 0 < len(ident) <= 256
+                    and not any(c.isspace() for c in ident))
+            if key == "runtimes":
+                require(type(row["isAvailable"]) is bool)
+                if ident.startswith(IOS):
+                    version(row["version"])
+            elif "isAvailable" in row:
+                require(type(row["isAvailable"]) is bool)
+    except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
+        blocked(state, "malformed_inventory")
+    state["stage"] = stage + "_validation"
+    return rows
+
+
+def discover(state):
+    # R9 used separate command limits for the driver and the controller.
+    rows = inventory(state, "runtime", "runtimes", 180)
+    candidates = []
+    for row in rows:
+        ident = row["identifier"]
+        if not ident.startswith(IOS):
+            continue
+        exact_id = ident in (IOS + "26-5", IOS + "26-5-0")
+        exact_version = version(row["version"]) == (26, 5, 0)
+        if exact_id != exact_version:
+            blocked(state, "identity_inconsistent")
+        if exact_id:
+            candidates.append(row)
+    if len(candidates) > 1:
+        blocked(state, "runtime_ambiguous")
+    if not candidates or not candidates[0]["isAvailable"]:
+        blocked(state, "runtime_unavailable")
+    row = candidates[0]
+    if (row["version"] not in ("26.5", "26.5.0") or row.get("name", "iOS 26.5") not in ("iOS 26.5", "iOS 26.5.0")
+            or row.get("platform", "iOS") != "iOS"):
+        blocked(state, "identity_inconsistent")
+    build = row.get("buildversion")
+    if "buildversion" in row and (type(build) is not str or not re.fullmatch(r"[A-Za-z0-9]{1,64}", build)):
+        blocked(state, "malformed_inventory")
+    # Also require the original simulator driver's exact version/identifier contract.
+    try:
+        runtime = runtime_id({"runtimes": rows}, "26.5")
+        require(runtime == row["identifier"])
+    except (KeyError, TypeError, ValueError):
+        blocked(state, "identity_inconsistent")
+
+    types = inventory(state, "device_type", "devicetypes", 120)
+    phones = [item for item in types if item["identifier"] == MODEL]
+    if len(phones) > 1:
+        blocked(state, "device_type_ambiguous")
+    if not phones:
+        blocked(state, "device_type_missing")
+    phone = phones[0]
+    if phone.get("name", "iPhone 15") != "iPhone 15" or phone.get("productFamily", "iPhone") != "iPhone":
+        blocked(state, "identity_inconsistent")
+    if not phone.get("isAvailable", True):
+        blocked(state, "device_type_unavailable")
+    return runtime, build
+
+
 def simulator(folder, state):
     state["stage"] = "toolchain"
     q.toolchain(command, "current")
-    state["stage"] = "runtime"
-    runtimes = json.loads(command("xcrun", "simctl", "list", "runtimes", "-j"))
-    runtime = runtime_id(runtimes, "26.5")
-    row, = [r for r in runtimes["runtimes"] if r.get("identifier") == runtime]
-    types = json.loads(command("xcrun", "simctl", "list", "devicetypes", "-j"))
-    require(sum(t["identifier"] == MODEL for t in types["devicetypes"]) == 1)
+    runtime, build = discover(state)
     state["stage"] = "creation"
     name = "TimeTrace-" + hashlib.sha256(str(folder).encode()).hexdigest()[:24]
     state["simulator_cleanup"] = "unconfirmed"
@@ -172,7 +269,7 @@ def simulator(folder, state):
         state["stage"] = "appearance"
         command("xcrun", "simctl", "ui", device, "appearance", "light")
         require(command("xcrun", "simctl", "ui", device, "appearance").lower() == "light")
-        workload(folder, device, row.get("buildversion"), state)
+        workload(folder, device, build, state)
     finally:
         state["simulator_cleanup"] = "failed"
         try:
@@ -184,6 +281,10 @@ def simulator(folder, state):
 
 def execute():
     state = dict(stage="host", command="not_run", simulator_cleanup="not_started", scratch_cleanup="not_started")
+    # Both checkouts have two-minute step caps. Share 20 minutes from
+    # controller entry through testing, reserving time for evidence,
+    # postchecks, simulator deletion and scratch cleanup within 30 minutes.
+    state["work_deadline"] = time.monotonic() + 1200
     os.umask(0o077)
     try:
         host()
@@ -209,6 +310,14 @@ def public(state):
     for key in ("simulator_cleanup", "scratch_cleanup"):
         require(state[key] in ("not_started", "unconfirmed", "passed", "failed"))
         out[key] = state[key]
+    if out["stage"] in DISCOVERY:
+        reason = state.get("reason")
+        require(type(reason) is str and reason in DISCOVERY[out["stage"]])
+        require(out["simulator_cleanup"] == "not_started" and out["scratch_cleanup"] in ("passed", "failed"))
+        require("observations" not in state)
+        out["reason"] = reason
+    else:
+        require("reason" not in state)
     if STAGES.index(out["stage"]) < STAGES.index("test_execution"):
         require(out["command"] == "not_run")
     if out["stage"] in ("evidence", "postcheck", "complete"):
@@ -274,6 +383,6 @@ def public(state):
 
 
 if __name__ == "__main__":
-    print("TimeTrace R10 " + json.dumps(public(execute()), sort_keys=True, separators=(",", ":")))
+    print("TimeTrace R11 " + json.dumps(public(execute()), sort_keys=True, separators=(",", ":")))
     # A two-case diagnostic cannot turn a release check green, even with two passes.
     raise SystemExit(1)

@@ -1,7 +1,7 @@
 name: TimeTrace focused calibration only
 on:
   push:
-    branches: [ci/d-pre-native-r10]
+    branches: [ci/d-pre-native-r11]
     paths: [.github/workflows/qualify-native.yml]
 permissions:
   contents: read
@@ -10,18 +10,20 @@ concurrency:
   cancel-in-progress: false
 jobs:
   focused-pair:
-    name: r10-calibration-debug
-    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native-r10' && github.event.created == true && github.event.forced == false && github.run_attempt == '1' }}
+    name: r11-calibration-debug
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native-r11' && github.event.created == true && github.event.forced == false && github.run_attempt == '1' }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
       - name: Check out isolated CI harness
+        timeout-minutes: 2
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           path: harness
           persist-credentials: false
       - name: Check out exact reviewed source
+        timeout-minutes: 2
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: 15d0040aa005d4f867063d38c4819b638952219c
