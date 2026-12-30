@@ -1,7 +1,7 @@
-name: TimeTrace isolated native qualification
+name: TimeTrace focused calibration only
 on:
   push:
-    branches: [ci/d-pre-native-r9]
+    branches: [ci/d-pre-native-r10]
     paths: [.github/workflows/qualify-native.yml]
 permissions:
   contents: read
@@ -9,11 +9,11 @@ concurrency:
   group: timetrace-d-pre-native
   cancel-in-progress: false
 jobs:
-  current-unit:
-    name: current-unit-medium-light-debug
-    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native-r9' && github.event.created == true && github.event.forced == false && github.run_attempt == '1' }}
+  focused-pair:
+    name: r10-calibration-debug
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native-r10' && github.event.created == true && github.event.forced == false && github.run_attempt == '1' }}
     runs-on: macos-26
-    timeout-minutes: 42
+    timeout-minutes: 30
     steps:
       - name: Check out isolated CI harness
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -24,11 +24,11 @@ jobs:
       - name: Check out exact reviewed source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b167f68340f710c76b98a9efaf7312a015804ae0
+          ref: 15d0040aa005d4f867063d38c4819b638952219c
           path: source
           persist-credentials: false
-      - name: Verify a single native workload
+      - name: Observe two native methods without granting qualification
         shell: bash
         env:
           TIMETRACE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 -B harness/.github/ci/qualify.py current-unit-medium-light-debug 2>/dev/null
+        run: python3 -B harness/.github/ci/r10.py 2>/dev/null
