@@ -14,9 +14,9 @@ final class LogTests: XCTestCase {
             excludeFromBackup: false, secrets: secrets)
     }
 
-    private func assertCommitted(_ disk: LogDisk, file: StaticString = #filePath, line: UInt = #line) throws {
+    private func assertCommitted(_ disk: LogDisk, diagnostic: String = "", file: StaticString = #filePath, line: UInt = #line) throws {
         let bytes = try Data(contentsOf: disk.file)
-        XCTAssertEqual(try disk.secrets.read(.marker), LogInitialization.committed(SecureLogCodec.digest(bytes)).bytes,
+        XCTAssertEqual(try disk.secrets.read(.marker), LogInitialization.committed(SecureLogCodec.digest(bytes)).bytes, diagnostic,
                        file: file, line: line)
     }
 
@@ -590,7 +590,8 @@ final class LogTests: XCTestCase {
     func testRealKeychainDeviceOnlyItemsAndReopen() throws {
         let service = "org.example.MomentLine.tests." + UUID().uuidString
         let secrets = KeychainLogSecrets(service: service)
-        let disk = temporaryDisk(secrets: secrets)
+        let observed = ObservedKeychain(secrets)
+        let disk = temporaryDisk(secrets: observed)
         defer {
             try? FileManager.default.removeItem(at: disk.directory)
             for item in [LogSecret.key, .marker] {
@@ -600,22 +601,35 @@ final class LogTests: XCTestCase {
                     kSecAttrAccount as String: item.rawValue,
                     kSecAttrSynchronizable as String: false
                 ]
-                SecItemDelete(query as CFDictionary)
+                let status = SecItemDelete(query as CFDictionary)
+                XCTAssertTrue(status == errSecSuccess || status == errSecItemNotFound,
+                              "TT8_dispose_\(securityCategory(status))")
             }
         }
-        XCTAssertNil(try secrets.read(.key))
-        XCTAssertNil(try secrets.read(.marker))
-        XCTAssertEqual(try disk.load(), [])
-        let key = try XCTUnwrap(secrets.read(.key))
-        XCTAssertEqual(key.count, 32)
-        try assertCommitted(disk)
-        XCTAssertThrowsError(try secrets.insert(Data(repeating: 0, count: 32), for: .key))
-        XCTAssertEqual(try secrets.read(.key), key)
+        XCTAssertNil(try observed.read(.key), "TT8_empty_key")
+        XCTAssertNil(try observed.read(.marker), "TT8_empty_marker")
+        XCTAssertEqual(try disk.load(), [], "TT8_initial_load")
+        let key = try XCTUnwrap(observed.read(.key), "TT8_key_present")
+        XCTAssertEqual(key.count, 32, "TT8_key_length")
+        try checkedStep("initial_marker") { try assertCommitted(disk, diagnostic: "TT8_initial_marker") }
+        XCTAssertThrowsError(try secrets.insert(Data(repeating: 0, count: 32), for: .key), "TT8_duplicate_accepted")
+        // The wrapper intentionally gives the same error for all add failures.
+        // Independently require a real duplicate result for the occupied slot.
+        let duplicate: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service, kSecAttrAccount as String: LogSecret.key.rawValue,
+            kSecAttrSynchronizable as String: false,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            kSecValueData as String: Data(repeating: 0, count: 32)
+        ]
+        let status = SecItemAdd(duplicate as CFDictionary, nil)
+        XCTAssertEqual(status, errSecDuplicateItem, "TT8_duplicate_\(securityCategory(status))")
+        XCTAssertEqual(try observed.read(.key), key, "TT8_key_changed")
         let entry = LogEntry(message: "Synthetic device-only key")
-        try disk.save([entry], replacing: [])
+        try checkedStep("authenticated_save") { try disk.save([entry], replacing: []) }
         let reopened = LogDisk(directory: disk.directory, excludeFromBackup: false,
-                               secrets: KeychainLogSecrets(service: service))
-        XCTAssertEqual(try reopened.load(), [entry])
+                               secrets: ObservedKeychain(KeychainLogSecrets(service: service)))
+        XCTAssertEqual(try reopened.load(), [entry], "TT8_authenticated_reopen")
     }
 
     @MainActor
@@ -2346,29 +2360,29 @@ final class LogTests: XCTestCase {
         // uses platform file I/O and CryptoKit with isolated memory secrets.
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        _ = try disk.load()
+        _ = try checkedStep("warm_open") { try disk.load() }
         let original = (0..<1_000).map { i in
             LogEntry(createdAt: Date(timeIntervalSinceReferenceDate: Double(i * 600)),
                      message: "Synthetic \(i) 🎯")
         }
-        try disk.save(original, replacing: [])
-        let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+        try checkedStep("warm_seed") { try disk.save(original, replacing: []) }
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"), "TT8_warm_zone")
         let calendar = Calendar(identifier: .gregorian)
         let options = XCTMeasureOptions()
         options.iterationCount = 3
         measure(metrics: [XCTClockMetric(), XCTMemoryMetric()], options: options) {
             do {
-                let entries = try disk.load()
-                XCTAssertEqual(entries, original)
+                let entries = try checkedStep("warm_read") { try disk.load() }
+                XCTAssertEqual(entries, original, "TT8_warm_records")
                 let groups = TimelineDay.newestFirst(entries, calendar: calendar, timeZone: zone)
-                XCTAssertEqual(groups.flatMap(\.entries), Array(original.reversed()))
-                try disk.save(entries, replacing: entries)
+                XCTAssertEqual(groups.flatMap(\.entries), Array(original.reversed()), "TT8_warm_order")
+                try checkedStep("warm_write") { try disk.save(entries, replacing: entries) }
             } catch {
-                XCTFail("Authenticated workload did not complete")
+                XCTFail("Authenticated workload did not complete - TT8_warm_workload")
             }
         }
-        XCTAssertEqual(try disk.load(), original)
-        try assertCommitted(disk)
+        XCTAssertEqual(try disk.load(), original, "TT8_warm_reload")
+        try checkedStep("warm_marker") { try assertCommitted(disk, diagnostic: "TT8_warm_marker") }
         try checkNoninteractiveSecrets()
         try collectHistoryMetrics()
     }
@@ -2381,26 +2395,41 @@ final class LogTests: XCTestCase {
             kSecAttrService as String: secrets.service, kSecAttrAccount as String: LogSecret.key.rawValue,
             kSecAttrSynchronizable as String: false]
         let bytes = Data(repeating: 3, count: 32)
-        try secrets.insert(bytes, for: .key)
-        defer { XCTAssertEqual(SecItemDelete(query as CFDictionary), errSecSuccess) }
+        let observed = ObservedKeychain(secrets)
+        try observed.insert(bytes, for: .key)
+        defer {
+            let status = SecItemDelete(query as CFDictionary)
+            XCTAssertEqual(status, errSecSuccess, "TT8_delete_\(securityCategory(status))")
+        }
         let context = LAContext()
         context.interactionNotAllowed = true
         var request = query
         request[kSecReturnAttributes as String] = true
         request[kSecUseAuthenticationContext as String] = context
         var result: CFTypeRef?
-        XCTAssertEqual(SecItemCopyMatching(request as CFDictionary, &result), errSecSuccess)
-        let attributes = try XCTUnwrap(result as? [String: Any])
-        XCTAssertEqual(attributes[kSecAttrService as String] as? String, secrets.service)
-        XCTAssertEqual(attributes[kSecAttrAccount as String] as? String, LogSecret.key.rawValue)
+        let copy = SecItemCopyMatching(request as CFDictionary, &result)
+        XCTAssertEqual(copy, errSecSuccess, "TT8_attributes_\(securityCategory(copy))")
+        let attributes = try XCTUnwrap(result as? [String: Any], "TT8_attribute_shape")
+        XCTAssertEqual(attributes[kSecAttrService as String] as? String, secrets.service, "TT8_service")
+        XCTAssertEqual(attributes[kSecAttrAccount as String] as? String, LogSecret.key.rawValue, "TT8_account")
         XCTAssertEqual(attributes[kSecAttrAccessible as String] as? String,
-                       kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
-        XCTAssertFalse(attributes[kSecAttrSynchronizable as String] as? Bool ?? false)
-        XCTAssertEqual(try secrets.read(.key), bytes)
+                       kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String, "TT8_accessible")
+        XCTAssertFalse(attributes[kSecAttrSynchronizable as String] as? Bool ?? false, "TT8_sync")
+        if let flag = attributes[kSecAttrSynchronizable as String] {
+            XCTAssertTrue(flag is Bool, "TT8_sync_type")
+        }
+        XCTAssertEqual(try observed.read(.key), bytes, "TT8_readback")
         let wrong = [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
-        XCTAssertEqual(SecItemUpdate(query as CFDictionary, wrong as CFDictionary), errSecSuccess)
-        XCTAssertThrowsError(try secrets.read(.key)) { error in
-            guard case LogError.invalidKey = error else { return XCTFail("Wrong rejection") }
+        let update = SecItemUpdate(query as CFDictionary, wrong as CFDictionary)
+        XCTAssertEqual(update, errSecSuccess, "TT8_update_\(securityCategory(update))")
+        // Prove which class was installed before accepting invalidKey as the rejection.
+        var changed: CFTypeRef?
+        let reread = SecItemCopyMatching(request as CFDictionary, &changed)
+        XCTAssertEqual(reread, errSecSuccess, "TT8_reread_\(securityCategory(reread))")
+        XCTAssertEqual((changed as? [String: Any])?[kSecAttrAccessible as String] as? String,
+                       kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String, "TT8_wrong_class_fixture")
+        XCTAssertThrowsError(try secrets.read(.key), "TT8_wrong_class_accepted") { error in
+            guard case LogError.invalidKey = error else { return XCTFail("Wrong rejection - TT8_wrong_class_error") }
         }
     }
 
@@ -2411,6 +2440,7 @@ final class LogTests: XCTestCase {
         func peakBytes() throws -> Int64 {
             var usage = rusage()
             guard getrusage(RUSAGE_SELF, &usage) == 0, usage.ru_maxrss > 0 else {
+                XCTFail("TT8_peak")
                 throw LogError.unavailable
             }
             return Int64(usage.ru_maxrss)
@@ -2420,61 +2450,66 @@ final class LogTests: XCTestCase {
         for count in [1_000, 10_000, 20_000] {
             let disk = temporaryDisk()
             defer { try? FileManager.default.removeItem(at: disk.directory) }
-            XCTAssertEqual(try disk.load(), [])
+            XCTAssertEqual(try disk.load(), [], "TT8_history_empty")
             let rows = (0..<count).map { i in
                 LogEntry(createdAt: Date(timeIntervalSince1970: Double(1_710_000_000 + (i / 2) * 121)),
                          message: "Synthetic \(i) " + String(repeating: "café 🎯 ", count: 6) + "end")
             }
             let original = LogEntry.chronological(rows)
-            try disk.save(original, replacing: [])
+            try checkedStep("history_seed") { try disk.save(original, replacing: []) }
             var times: [String: Double] = [:]
             func timed<T>(_ name: String, _ body: () throws -> T) rethrows -> T {
-                XCTAssertTrue(Thread.isMainThread)
+                XCTAssertTrue(Thread.isMainThread, "TT8_main_thread")
                 let start = ProcessInfo.processInfo.systemUptime
-                let result = try body()
+                let result: T
+                do { result = try body() }
+                catch {
+                    XCTFail("TT8_history_\(name)")
+                    throw error
+                }
                 let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
-                XCTAssertGreaterThan(elapsed, 0)
+                XCTAssertGreaterThan(elapsed, 0, "TT8_elapsed")
                 times[name] = elapsed
                 return result
             }
             let store = timed("reopen") { LogStore(dataAvailable: { true }, makeDisk: { disk }) }
-            XCTAssertEqual(store.entries, original)
-            let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"))
+            XCTAssertEqual(store.entries, original, "TT8_history_reopen")
+            let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"), "TT8_history_zone")
             let groups = timed("calendar") {
                 TimelineDay.newestFirst(store.entries, calendar: Calendar(identifier: .gregorian), timeZone: zone)
             }
-            XCTAssertEqual(groups.flatMap(\.entries), Array(original.reversed()))
+            XCTAssertEqual(groups.flatMap(\.entries), Array(original.reversed()), "TT8_history_order")
             let session = store.sessionID
             try timed("saveOne") {
                 try store.add("One more", at: Date(timeIntervalSince1970: 1_800_000_000), session: session)
             }
-            let added = try XCTUnwrap(store.entries.last)
-            XCTAssertEqual(added.message, "One more")
+            let added = try XCTUnwrap(store.entries.last, "TT8_added_present")
+            XCTAssertEqual(added.message, "One more", "TT8_added_message")
             try timed("editOne") {
                 try store.edit(added.id, message: "Adjusted", timestamp: Date(timeIntervalSince1970: 0),
                                session: session)
             }
-            XCTAssertEqual(store.entries.first?.id, added.id)
+            XCTAssertEqual(store.entries.first?.id, added.id, "TT8_edit_order")
             try timed("deleteOne") { try store.delete(added.id, session: session) }
-            XCTAssertEqual(store.entries, original)
-            XCTAssertEqual(try disk.load(), original)
-            try assertCommitted(disk)
+            XCTAssertEqual(store.entries, original, "TT8_delete_records")
+            XCTAssertEqual(try disk.load(), original, "TT8_history_reload")
+            try checkedStep("history_marker") { try assertCommitted(disk, diagnostic: "TT8_history_marker") }
             let selected = Set(original.prefix(10).map(\.id))
             let file = try timed("selected10") {
                 try store.makeExport(selected: selected, format: .json, session: session)
             }
             let accepted = timed("handoff10") { store.canHandoffExport(file, session: session) }
             store.finishExport(file)
-            XCTAssertTrue(accepted)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path))
+            XCTAssertTrue(accepted, "TT8_handoff")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path), "TT8_export_cleanup")
             samples[String(count)] = times
             peaks[String(count)] = try peakBytes()
         }
-        let attachment = XCTAttachment(data: try JSONEncoder().encode(samples), uniformTypeIdentifier: "public.json")
+        let attachment = XCTAttachment(data: try checkedStep("timing_encode") { try JSONEncoder().encode(samples) }, uniformTypeIdentifier: "public.json")
         attachment.name = "TimeTraceHistoryMilliseconds"
         attachment.lifetime = .keepAlways
         add(attachment)
-        let memory = XCTAttachment(data: try JSONEncoder().encode(peaks), uniformTypeIdentifier: "public.json")
+        let memory = XCTAttachment(data: try checkedStep("peak_encode") { try JSONEncoder().encode(peaks) }, uniformTypeIdentifier: "public.json")
         memory.name = "TimeTraceHistoryPeakRSSBytes"
         memory.lifetime = .keepAlways
         add(memory)
@@ -2503,5 +2538,98 @@ private final class MemoryLogSecrets: LogSecrets {
         if case .committed = next, failFinalize { throw LogError.keyUnavailable }
         if case .writing = next, failPending { throw LogError.keyUnavailable }
         items[.marker] = next.bytes
+    }
+}
+
+// Test target only. The production adapter decides every result. A probe
+// describes a separate call on a disposable item, never a recovered status.
+private func securityCategory(_ status: OSStatus) -> String {
+    switch status {
+    case errSecSuccess: return "ok"
+    case errSecMissingEntitlement: return "entitlement"
+    case errSecInteractionNotAllowed: return "interaction"
+    case errSecNotAvailable: return "unavailable"
+    case errSecAuthFailed: return "auth"
+    case errSecParam: return "parameter"
+    case errSecItemNotFound: return "absent"
+    case errSecDuplicateItem: return "duplicate"
+    default: return "other"
+    }
+}
+
+private final class ObservedKeychain: LogSecrets {
+    private let real: KeychainLogSecrets
+    private var recorded = false
+
+    init(_ real: KeychainLogSecrets) { self.real = real }
+
+    func read(_ item: LogSecret) throws -> Data? {
+        try observe(item == .key ? "read_key" : "read_marker", item) { try real.read(item) }
+    }
+
+    func insert(_ data: Data, for item: LogSecret) throws {
+        try observe(item == .key ? "insert_key" : "insert_marker", item) {
+            try real.insert(data, for: item)
+        }
+    }
+
+    func replaceMarker(_ next: LogInitialization, replacing previous: LogInitialization) throws {
+        try observe("replace_marker", .marker) { try real.replaceMarker(next, replacing: previous) }
+    }
+
+    private func observe<T>(_ point: String, _ item: LogSecret, _ operation: () throws -> T) rethrows -> T {
+        do { return try operation() }
+        catch {
+            if !recorded {
+                recorded = true
+                let reason: String
+                switch error {
+                case LogError.invalidKey: reason = "invalid"
+                case LogError.inconsistentStore: reason = "inconsistent"
+                case LogError.keyUnavailable where point != "replace_marker":
+                    reason = "probe_" + probe(item, insert: point.hasPrefix("insert_"))
+                case LogError.keyUnavailable: reason = "unavailable"
+                default: reason = "other"
+                }
+                XCTFail("TT8_\(point)_\(reason)")
+            }
+            throw error
+        }
+    }
+
+    private func probe(_ item: LogSecret, insert: Bool) -> String {
+        // An independent, non-synchronizing test namespace. Never repeat or
+        // update the production operation, and never read the real test value.
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "org.example.MomentLine.tests." + UUID().uuidString,
+            kSecAttrAccount as String: item.rawValue, kSecAttrSynchronizable as String: false
+        ]
+        var request = query
+        if insert {
+            request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            request[kSecValueData as String] = Data(repeating: 3, count: item == .key ? 32 : 33)
+            let status = SecItemAdd(request as CFDictionary, nil)
+            if status == errSecSuccess && SecItemDelete(query as CFDictionary) != errSecSuccess {
+                return "cleanup"
+            }
+            return securityCategory(status)
+        }
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        request[kSecUseAuthenticationContext as String] = context
+        request[kSecReturnData as String] = true
+        request[kSecReturnAttributes as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var ignored: CFTypeRef?
+        return securityCategory(SecItemCopyMatching(request as CFDictionary, &ignored))
+    }
+}
+
+private func checkedStep<T>(_ point: String, _ operation: () throws -> T) rethrows -> T {
+    do { return try operation() }
+    catch {
+        XCTFail("TT8_\(point)")
+        throw error
     }
 }
