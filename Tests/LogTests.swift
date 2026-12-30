@@ -589,6 +589,9 @@ final class LogTests: XCTestCase {
 
     func testRealKeychainDeviceOnlyItemsAndReopen() throws {
         let record = FailureRecord(self, .keychain)
+#if TIMETRACE_R10 && targetEnvironment(simulator)
+        record.calibrate()
+#endif
         defer { record.attach() }
         let service = "org.example.MomentLine.tests." + UUID().uuidString
         let secrets = KeychainLogSecrets(service: service)
@@ -2377,6 +2380,9 @@ final class LogTests: XCTestCase {
     @MainActor
     func testNativeReopenTimelineAndWriteMetrics() async throws {
         let record = FailureRecord(self, .metrics)
+#if TIMETRACE_R10 && targetEnvironment(simulator)
+        record.calibrate()
+#endif
         defer { record.attach() }
         // Separate simulator metrics from Linux adapter timings. The fixture
         // uses platform file I/O and CryptoKit with isolated memory secrets.
@@ -2735,6 +2741,9 @@ private final class FailureRecord {
 
     private enum Point: String {
         case unobserved
+#if TIMETRACE_R10 && targetEnvironment(simulator)
+        case controlKeychain, controlMetrics
+#endif
         case accessible, account, added_message, added_present, attribute_shape, attributes_absent
         case attributes_auth, attributes_duplicate, attributes_entitlement, attributes_interaction
         case attributes_other, attributes_parameter, attributes_unavailable, authenticated_reopen
@@ -2805,12 +2814,43 @@ private final class FailureRecord {
         check(point, body)
     }
 
+#if TIMETRACE_R10 && targetEnvironment(simulator)
+    private enum Fixture: Error { case known }
+
+    // A separate recorder catches only its own synthetic throw. Never turn
+    // an actual XCTest failure into a control or change the real recorder.
+    func calibrate() {
+        let control = FailureRecord(owner, method)
+        let expected: Point = method == .metrics ? .controlMetrics : .controlKeychain
+        do {
+            try control.check(expected.rawValue) { () throws -> Void in throw Fixture.known }
+        } catch Fixture.known {
+            guard control.first == expected else { return }
+            control.emit(expected, name: method == .metrics ? "TimeTraceR10Metrics" : "TimeTraceR10Keychain")
+        } catch {
+            return
+        }
+    }
+#endif
+
     func attach() {
         guard first != nil || (owner.testRun?.totalFailureCount ?? 0) > 0 else { return }
         let point = first ?? .unobserved
+        emit(point, name: method == .metrics ? "TimeTraceR9Metrics" : "TimeTraceR9Keychain")
+    }
+
+    private func emit(_ point: Point, name: String) {
         let json = #"{"version":1,"method":"\#(method.rawValue)","point":"\#(point.rawValue)"}"#
-        let record = XCTAttachment(data: Data(json.utf8), uniformTypeIdentifier: "public.json")
-        record.name = method == .metrics ? "TimeTraceR9Metrics" : "TimeTraceR9Keychain"
+        let bytes = Data(json.utf8)
+#if TIMETRACE_R10 && targetEnvironment(simulator)
+        // Only on the dedicated, freshly created simulator. Mirror the same
+        // fixed bytes privately for independent comparison with Xcode export.
+        // A missing copy is unavailable. Never overwrite an earlier sample.
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".r10")
+        try? bytes.write(to: file, options: .withoutOverwriting)
+#endif
+        let record = XCTAttachment(data: bytes, uniformTypeIdentifier: "public.json")
+        record.name = name
         record.lifetime = .keepAlways
         owner.add(record)
     }
