@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """One isolated qualification cell. Publish only the allowlisted summary or
 blocked status. On a failed test command the latter can include categories,
-counts and up to three failed identities from the pinned public inventory."""
+counts, up to three failed public identities and two fixed assertion codes."""
 import hashlib
 import json
 import os
@@ -14,7 +14,11 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from device_package import COMMIT, TREE, digest_file, require
+from device_package import COMMIT as BASE_COMMIT, TREE as BASE_TREE, digest_file, require
+
+# Only the isolated Debug unit cell consumes the test-only source revision.
+COMMIT = "da6cd85096b909041af6a9382ac16d5dad1ed4ad"
+TREE = "46ef029131ff1283586bdf7df6dd69fae61a0f5f"
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[2] / "source"
@@ -201,7 +205,7 @@ def validate_host():
     env = os.environ
     require(env.get("GITHUB_REPOSITORY") == "SmithSoftwareDev/TimeTrace_iOS"
             and env.get("GITHUB_REPOSITORY_ID") == "1503017113"
-            and env.get("GITHUB_REF") == "refs/heads/ci/d-pre-native-r7"
+            and env.get("GITHUB_REF") == "refs/heads/ci/d-pre-native-r8"
             and env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_RUN_ATTEMPT") == "1"
             and env.get("TIMETRACE_RUNNER_ENVIRONMENT") == "github-hosted"
             and env.get("RUNNER_OS") == "macOS" and sys.platform == "darwin", "Wrong host")
@@ -514,7 +518,8 @@ def qualify(cell, folder, log, state=None):
                       "CODE_SIGNING_REQUIRED = NO\n")
     os.environ["XCODE_XCCONFIG_FILE"] = str(config)
     out = folder / "validation"
-    report = dict(cell=cell, commit=COMMIT, tree=TREE, xcode=xcode, sdk=sdk)
+    commit, tree = (COMMIT, TREE) if cell == CELL else (BASE_COMMIT, BASE_TREE)
+    report = dict(cell=cell, commit=commit, tree=tree, xcode=xcode, sdk=sdk)
     if device:
         settings = json.loads(command("xcodebuild", "-project", "TimeTrace.xcodeproj", "-scheme", "TimeTrace",
                                       "-configuration", "Release", "-sdk", "iphoneos", "-destination",
@@ -534,7 +539,7 @@ def qualify(cell, folder, log, state=None):
         verified = command(sys.executable, "-B", str(HERE / "device_package.py"), "verify", str(out / "package"))
         require(verified == records[0], "Independent verification disagreement")
         data = json.loads(verified.split(" ", 1)[1])
-        require((data["commit"], data["tree"], data["xcode"], data["iphoneos_sdk"]) == (COMMIT, TREE, xcode, sdk)
+        require((data["commit"], data["tree"], data["xcode"], data["iphoneos_sdk"]) == (commit, tree, xcode, sdk)
                 and data["device_binary"]["unsigned"] is True and data["source_inventory"] == 45,
                 "Device evidence mismatch")
         binary = data["device_binary"]["executable_sha256"]
@@ -549,7 +554,7 @@ def qualify(cell, folder, log, state=None):
         models = json.loads(command("xcrun", "simctl", "list", "devicetypes", "-j"))["devicetypes"]
         require(sum(d["identifier"] == "com.apple.CoreSimulator.SimDeviceType." + model
                     for d in models) == 1, "Missing or ambiguous phone model")
-        args = dict(commit=COMMIT, tree=TREE, suite=suite, model=model, runtime=runtime,
+        args = dict(commit=commit, tree=tree, suite=suite, model=model, runtime=runtime,
                     appearance=theme, configuration=config)
         driver = str(HERE.parents[1] / "scripts/qualify_simulator.py") if cell == CELL else "scripts/qualify_simulator.py"
         invocation = [sys.executable, "-B", driver, "--output", str(out)]

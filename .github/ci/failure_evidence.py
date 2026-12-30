@@ -39,6 +39,7 @@ class Failure(NamedTuple):
     identities: tuple = ()
     rejected_at: str = ""
     review: object = None
+    points: tuple = ()
 
 
 class TooLarge(Exception):
@@ -89,6 +90,12 @@ def public(item):
     check(len(item.identities) == min(MAX_NAMES, failed) and tuple(sorted(set(item.identities))) == item.identities)
     check(all(type(case) is str and case in contract()[1] for case in item.identities))
     result.update(observed=total, passed=passed, failed=failed, skipped=skipped, failed_cases=list(item.identities))
+    if item.points:
+        try:
+            import assertion_points as ap
+            result["points"] = ap.projection(item.points, item.identities, item.counts, item.bundle)
+        except Exception:
+            pass  # An optional annotation can never replace the primary result.
     return result
 
 
@@ -287,8 +294,17 @@ def reconcile(command, summary, tree, created):
         bad = {k for k, v in rows.items() if v == "Failed"}
         check(len(rows) == total and len(bad) == failed and sum(v == "Skipped" for v in rows.values()) == skipped)
         check(bad == {failed_identity(issue, expected) for issue in issues})
+        points = ()
+        if total == 105 and skipped == 0 and command in {"exit_65", "nonzero"}:
+            try:
+                import assertion_points as ap
+                if bad <= ap.NAMES.keys():
+                    points = ap.collect(((failed_identity(row, expected), row) for row in issues),
+                                        one(tree["testNodes"]), bad)
+            except Exception:
+                pass  # Omit ambiguous or unavailable details, retaining attribution.
         return Failure(command, "full_failure" if total == 105 else "partial_failure",
-                       marker, counts[:4], tuple(sorted(bad)[:MAX_NAMES]))
+                       marker, counts[:4], tuple(sorted(bad)[:MAX_NAMES]), points=points)
     except (ValueError, TypeError, KeyError, AttributeError, IndexError):
         return Failure(command, "invalid", rejected_at=phase)
 
