@@ -1,7 +1,7 @@
 name: TimeTrace isolated native qualification
 on:
   push:
-    branches: [ci/d-pre-native-r8]
+    branches: [ci/d-pre-native-r9]
     paths: [.github/workflows/qualify-native.yml]
 permissions:
   contents: read
@@ -11,7 +11,7 @@ concurrency:
 jobs:
   current-unit:
     name: current-unit-medium-light-debug
-    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native-r8' && github.event.created == true && github.event.forced == false && github.run_attempt == '1' }}
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native-r9' && github.event.created == true && github.event.forced == false && github.run_attempt == '1' }}
     runs-on: macos-26
     timeout-minutes: 42
     steps:
@@ -24,7 +24,7 @@ jobs:
       - name: Check out exact reviewed source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: da6cd85096b909041af6a9382ac16d5dad1ed4ad
+          ref: b167f68340f710c76b98a9efaf7312a015804ae0
           path: source
           persist-credentials: false
       - name: Verify a single native workload

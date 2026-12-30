@@ -17,8 +17,8 @@ sys.dont_write_bytecode = True
 from device_package import COMMIT as BASE_COMMIT, TREE as BASE_TREE, digest_file, require
 
 # Only the isolated Debug unit cell consumes the test-only source revision.
-COMMIT = "da6cd85096b909041af6a9382ac16d5dad1ed4ad"
-TREE = "46ef029131ff1283586bdf7df6dd69fae61a0f5f"
+COMMIT = "b167f68340f710c76b98a9efaf7312a015804ae0"
+TREE = "3309e9a77075abe5bc544953957097fa30733796"
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parents[2] / "source"
@@ -205,7 +205,7 @@ def validate_host():
     env = os.environ
     require(env.get("GITHUB_REPOSITORY") == "SmithSoftwareDev/TimeTrace_iOS"
             and env.get("GITHUB_REPOSITORY_ID") == "1503017113"
-            and env.get("GITHUB_REF") == "refs/heads/ci/d-pre-native-r8"
+            and env.get("GITHUB_REF") == "refs/heads/ci/d-pre-native-r9"
             and env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_RUN_ATTEMPT") == "1"
             and env.get("TIMETRACE_RUNNER_ENVIRONMENT") == "github-hosted"
             and env.get("RUNNER_OS") == "macOS" and sys.platform == "darwin", "Wrong host")
@@ -388,6 +388,8 @@ def replay_measurements(reader, folder):
     changed = False
     for item in rows:
         for detail in item["attachments"]:
+            require(not detail.get("suggestedHumanReadableName", "").startswith("TimeTraceR9"),
+                    "Unexpected failure record in passing evidence")
             if not detail.get("suggestedHumanReadableName", "").startswith(
                     ("TimeTraceHistoryMilliseconds", "TimeTraceHistoryPeakRSSBytes")):
                 continue

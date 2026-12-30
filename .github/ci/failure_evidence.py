@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Read-only, failure-only diagnostics. No pass decision and no attachment export."""
+"""Read-only, failure-only diagnostics. No pass decision. Optional private export only after reconciliation."""
 import hashlib
 import importlib.util
 import json
@@ -40,6 +40,7 @@ class Failure(NamedTuple):
     rejected_at: str = ""
     review: object = None
     points: tuple = ()
+    attribution: tuple = ()
 
 
 class TooLarge(Exception):
@@ -90,7 +91,13 @@ def public(item):
     check(len(item.identities) == min(MAX_NAMES, failed) and tuple(sorted(set(item.identities))) == item.identities)
     check(all(type(case) is str and case in contract()[1] for case in item.identities))
     result.update(observed=total, passed=passed, failed=failed, skipped=skipped, failed_cases=list(item.identities))
-    if item.points:
+    if item.attribution:
+        try:
+            import structured_failure as sf
+            result["attribution"] = sf.project(item)
+        except Exception:
+            pass  # Unpublishable detail cannot change the primary outcome.
+    elif item.points:
         try:
             import assertion_points as ap
             result["points"] = ap.projection(item.points, item.identities, item.counts, item.bundle)
@@ -239,7 +246,7 @@ def observed_cases(root, gate, expected):
     return cases
 
 
-def reconcile(command, summary, tree, created):
+def reconcile(command, summary, tree, created, *, legacy_points=True):
     gate, expected = contract()
     phase = "result"
     try:
@@ -295,7 +302,7 @@ def reconcile(command, summary, tree, created):
         check(len(rows) == total and len(bad) == failed and sum(v == "Skipped" for v in rows.values()) == skipped)
         check(bad == {failed_identity(issue, expected) for issue in issues})
         points = ()
-        if total == 105 and skipped == 0 and command in {"exit_65", "nonzero"}:
+        if legacy_points and total == 105 and skipped == 0 and command in {"exit_65", "nonzero"}:
             try:
                 import assertion_points as ap
                 if bad <= ap.NAMES.keys():
@@ -398,7 +405,15 @@ def inspect_failure(directory, *, cleanup_recorded):
         tree = read_view(bundle, "tests", deadline)
         if tree is None:
             return Failure(command, "incomplete")
-        return reconcile(command, summary, tree, created)
+        primary = reconcile(command, summary, tree, created, legacy_points=False)
+        try:
+            import structured_failure as sf
+            gate, expected = contract()
+            records = sf.extract(primary, bundle, deadline, gate, summary, tree,
+                                 lambda row: failed_identity(row, expected))
+            return primary._replace(attribution=records)
+        except Exception:
+            return primary
     except TooLarge:
         return Failure(command, "too_large")
     except (TimeoutError, subprocess.TimeoutExpired):
