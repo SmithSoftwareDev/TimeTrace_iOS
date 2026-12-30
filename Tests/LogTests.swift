@@ -588,9 +588,11 @@ final class LogTests: XCTestCase {
     }
 
     func testRealKeychainDeviceOnlyItemsAndReopen() throws {
+        let record = FailureRecord(self, .keychain)
+        defer { record.attach() }
         let service = "org.example.MomentLine.tests." + UUID().uuidString
         let secrets = KeychainLogSecrets(service: service)
-        let observed = ObservedKeychain(secrets)
+        let observed = ObservedKeychain(secrets, record: record)
         let disk = temporaryDisk(secrets: observed)
         defer {
             try? FileManager.default.removeItem(at: disk.directory)
@@ -602,17 +604,30 @@ final class LogTests: XCTestCase {
                     kSecAttrSynchronizable as String: false
                 ]
                 let status = SecItemDelete(query as CFDictionary)
+                if status != errSecSuccess && status != errSecItemNotFound { record.note("dispose_\(securityCategory(status))") }
                 XCTAssertTrue(status == errSecSuccess || status == errSecItemNotFound,
                               "TT8_dispose_\(securityCategory(status))")
             }
         }
-        XCTAssertNil(try observed.read(.key), "TT8_empty_key")
-        XCTAssertNil(try observed.read(.marker), "TT8_empty_marker")
-        XCTAssertEqual(try disk.load(), [], "TT8_initial_load")
-        let key = try XCTUnwrap(observed.read(.key), "TT8_key_present")
-        XCTAssertEqual(key.count, 32, "TT8_key_length")
-        try checkedStep("initial_marker") { try assertCommitted(disk, diagnostic: "TT8_initial_marker") }
-        XCTAssertThrowsError(try secrets.insert(Data(repeating: 0, count: 32), for: .key), "TT8_duplicate_accepted")
+        try record.check("empty_key") {
+            XCTAssertNil(try observed.read(.key), "TT8_empty_key")
+        }
+        try record.check("empty_marker") {
+            XCTAssertNil(try observed.read(.marker), "TT8_empty_marker")
+        }
+        try record.check("initial_load") {
+            XCTAssertEqual(try disk.load(), [], "TT8_initial_load")
+        }
+        let key = try record.check("key_present") {
+            try XCTUnwrap(observed.read(.key), "TT8_key_present")
+        }
+        record.assertion("key_length") {
+            XCTAssertEqual(key.count, 32, "TT8_key_length")
+        }
+        try checkedStep(record, "initial_marker") { try assertCommitted(disk, diagnostic: "TT8_initial_marker") }
+        try record.check("duplicate_accepted") {
+            XCTAssertThrowsError(try secrets.insert(Data(repeating: 0, count: 32), for: .key), "TT8_duplicate_accepted")
+        }
         // The wrapper intentionally gives the same error for all add failures.
         // Independently require a real duplicate result for the occupied slot.
         let duplicate: [String: Any] = [
@@ -623,13 +638,18 @@ final class LogTests: XCTestCase {
             kSecValueData as String: Data(repeating: 0, count: 32)
         ]
         let status = SecItemAdd(duplicate as CFDictionary, nil)
+        if status != errSecDuplicateItem { record.note("duplicate_\(securityCategory(status))") }
         XCTAssertEqual(status, errSecDuplicateItem, "TT8_duplicate_\(securityCategory(status))")
-        XCTAssertEqual(try observed.read(.key), key, "TT8_key_changed")
+        try record.check("key_changed") {
+            XCTAssertEqual(try observed.read(.key), key, "TT8_key_changed")
+        }
         let entry = LogEntry(message: "Synthetic device-only key")
-        try checkedStep("authenticated_save") { try disk.save([entry], replacing: []) }
+        try checkedStep(record, "authenticated_save") { try disk.save([entry], replacing: []) }
         let reopened = LogDisk(directory: disk.directory, excludeFromBackup: false,
-                               secrets: ObservedKeychain(KeychainLogSecrets(service: service)))
-        XCTAssertEqual(try reopened.load(), [entry], "TT8_authenticated_reopen")
+                               secrets: ObservedKeychain(KeychainLogSecrets(service: service), record: record))
+        try record.check("authenticated_reopen") {
+            XCTAssertEqual(try reopened.load(), [entry], "TT8_authenticated_reopen")
+        }
     }
 
     @MainActor
@@ -2356,49 +2376,61 @@ final class LogTests: XCTestCase {
 
     @MainActor
     func testNativeReopenTimelineAndWriteMetrics() async throws {
+        let record = FailureRecord(self, .metrics)
+        defer { record.attach() }
         // Separate simulator metrics from Linux adapter timings. The fixture
         // uses platform file I/O and CryptoKit with isolated memory secrets.
         let disk = temporaryDisk()
         defer { try? FileManager.default.removeItem(at: disk.directory) }
-        _ = try checkedStep("warm_open") { try disk.load() }
+        _ = try checkedStep(record, "warm_open") { try disk.load() }
         let original = (0..<1_000).map { i in
             LogEntry(createdAt: Date(timeIntervalSinceReferenceDate: Double(i * 600)),
                      message: "Synthetic \(i) 🎯")
         }
-        try checkedStep("warm_seed") { try disk.save(original, replacing: []) }
-        let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"), "TT8_warm_zone")
+        try checkedStep(record, "warm_seed") { try disk.save(original, replacing: []) }
+        let zone = try record.check("warm_zone") {
+            try XCTUnwrap(TimeZone(identifier: "America/Chicago"), "TT8_warm_zone")
+        }
         let calendar = Calendar(identifier: .gregorian)
         let options = XCTMeasureOptions()
         options.iterationCount = 3
         measure(metrics: [XCTClockMetric(), XCTMemoryMetric()], options: options) {
             do {
-                let entries = try checkedStep("warm_read") { try disk.load() }
-                XCTAssertEqual(entries, original, "TT8_warm_records")
+                let entries = try checkedStep(record, "warm_read") { try disk.load() }
+                record.assertion("warm_records") {
+                    XCTAssertEqual(entries, original, "TT8_warm_records")
+                }
                 let groups = TimelineDay.newestFirst(entries, calendar: calendar, timeZone: zone)
-                XCTAssertEqual(groups.flatMap(\.entries), Array(original.reversed()), "TT8_warm_order")
-                try checkedStep("warm_write") { try disk.save(entries, replacing: entries) }
+                record.assertion("warm_order") {
+                    XCTAssertEqual(groups.flatMap(\.entries), Array(original.reversed()), "TT8_warm_order")
+                }
+                try checkedStep(record, "warm_write") { try disk.save(entries, replacing: entries) }
             } catch {
+                record.note("warm_workload")
                 XCTFail("Authenticated workload did not complete - TT8_warm_workload")
             }
         }
-        XCTAssertEqual(try disk.load(), original, "TT8_warm_reload")
-        try checkedStep("warm_marker") { try assertCommitted(disk, diagnostic: "TT8_warm_marker") }
-        try checkNoninteractiveSecrets()
-        try collectHistoryMetrics()
+        try record.check("warm_reload") {
+            XCTAssertEqual(try disk.load(), original, "TT8_warm_reload")
+        }
+        try checkedStep(record, "warm_marker") { try assertCommitted(disk, diagnostic: "TT8_warm_marker") }
+        try checkNoninteractiveSecrets(record)
+        try collectHistoryMetrics(record)
     }
 
     // Read only disposable simulator items. Confirm both attributes and
     // failure on a valid Keychain item with the wrong protection class.
-    private func checkNoninteractiveSecrets() throws {
+    private func checkNoninteractiveSecrets(_ record: FailureRecord) throws {
         let secrets = KeychainLogSecrets(service: "org.example.MomentLine.tests." + UUID().uuidString)
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: secrets.service, kSecAttrAccount as String: LogSecret.key.rawValue,
             kSecAttrSynchronizable as String: false]
         let bytes = Data(repeating: 3, count: 32)
-        let observed = ObservedKeychain(secrets)
+        let observed = ObservedKeychain(secrets, record: record)
         try observed.insert(bytes, for: .key)
         defer {
             let status = SecItemDelete(query as CFDictionary)
+            if status != errSecSuccess { record.note("delete_\(securityCategory(status))") }
             XCTAssertEqual(status, errSecSuccess, "TT8_delete_\(securityCategory(status))")
         }
         let context = LAContext()
@@ -2408,38 +2440,63 @@ final class LogTests: XCTestCase {
         request[kSecUseAuthenticationContext as String] = context
         var result: CFTypeRef?
         let copy = SecItemCopyMatching(request as CFDictionary, &result)
+        if copy != errSecSuccess { record.note("attributes_\(securityCategory(copy))") }
         XCTAssertEqual(copy, errSecSuccess, "TT8_attributes_\(securityCategory(copy))")
-        let attributes = try XCTUnwrap(result as? [String: Any], "TT8_attribute_shape")
-        XCTAssertEqual(attributes[kSecAttrService as String] as? String, secrets.service, "TT8_service")
-        XCTAssertEqual(attributes[kSecAttrAccount as String] as? String, LogSecret.key.rawValue, "TT8_account")
-        XCTAssertEqual(attributes[kSecAttrAccessible as String] as? String,
-                       kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String, "TT8_accessible")
-        XCTAssertFalse(attributes[kSecAttrSynchronizable as String] as? Bool ?? false, "TT8_sync")
-        if let flag = attributes[kSecAttrSynchronizable as String] {
-            XCTAssertTrue(flag is Bool, "TT8_sync_type")
+        let attributes = try record.check("attribute_shape") {
+            try XCTUnwrap(result as? [String: Any], "TT8_attribute_shape")
         }
-        XCTAssertEqual(try observed.read(.key), bytes, "TT8_readback")
+        record.assertion("service") {
+            XCTAssertEqual(attributes[kSecAttrService as String] as? String, secrets.service, "TT8_service")
+        }
+        record.assertion("account") {
+            XCTAssertEqual(attributes[kSecAttrAccount as String] as? String, LogSecret.key.rawValue, "TT8_account")
+        }
+        record.assertion("accessible") {
+            XCTAssertEqual(attributes[kSecAttrAccessible as String] as? String,
+                           kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String, "TT8_accessible")
+        }
+        record.assertion("sync") {
+            XCTAssertFalse(attributes[kSecAttrSynchronizable as String] as? Bool ?? false, "TT8_sync")
+        }
+        if let flag = attributes[kSecAttrSynchronizable as String] {
+            record.assertion("sync_type") {
+                XCTAssertTrue(flag is Bool, "TT8_sync_type")
+            }
+        }
+        try record.check("readback") {
+            XCTAssertEqual(try observed.read(.key), bytes, "TT8_readback")
+        }
         let wrong = [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
         let update = SecItemUpdate(query as CFDictionary, wrong as CFDictionary)
+        if update != errSecSuccess { record.note("update_\(securityCategory(update))") }
         XCTAssertEqual(update, errSecSuccess, "TT8_update_\(securityCategory(update))")
         // Prove which class was installed before accepting invalidKey as the rejection.
         var changed: CFTypeRef?
         let reread = SecItemCopyMatching(request as CFDictionary, &changed)
+        if reread != errSecSuccess { record.note("reread_\(securityCategory(reread))") }
         XCTAssertEqual(reread, errSecSuccess, "TT8_reread_\(securityCategory(reread))")
-        XCTAssertEqual((changed as? [String: Any])?[kSecAttrAccessible as String] as? String,
-                       kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String, "TT8_wrong_class_fixture")
-        XCTAssertThrowsError(try secrets.read(.key), "TT8_wrong_class_accepted") { error in
-            guard case LogError.invalidKey = error else { return XCTFail("Wrong rejection - TT8_wrong_class_error") }
+        record.assertion("wrong_class_fixture") {
+            XCTAssertEqual((changed as? [String: Any])?[kSecAttrAccessible as String] as? String,
+                           kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String, "TT8_wrong_class_fixture")
+        }
+        try record.check("wrong_class_accepted") {
+            XCTAssertThrowsError(try secrets.read(.key), "TT8_wrong_class_accepted") { error in
+                guard case LogError.invalidKey = error else {
+                    record.note("wrong_class_error")
+                    return XCTFail("Wrong rejection - TT8_wrong_class_error")
+                }
+            }
         }
     }
 
     @MainActor
-    private func collectHistoryMetrics() throws {
+    private func collectHistoryMetrics(_ record: FailureRecord) throws {
         // Darwin reports ru_maxrss in bytes. This is the process high-water
         // mark, including earlier tests, not an allocation delta for one call.
         func peakBytes() throws -> Int64 {
             var usage = rusage()
             guard getrusage(RUSAGE_SELF, &usage) == 0, usage.ru_maxrss > 0 else {
+                record.note("peak")
                 XCTFail("TT8_peak")
                 throw LogError.unavailable
             }
@@ -2450,66 +2507,93 @@ final class LogTests: XCTestCase {
         for count in [1_000, 10_000, 20_000] {
             let disk = temporaryDisk()
             defer { try? FileManager.default.removeItem(at: disk.directory) }
-            XCTAssertEqual(try disk.load(), [], "TT8_history_empty")
+            try record.check("history_empty") {
+                XCTAssertEqual(try disk.load(), [], "TT8_history_empty")
+            }
             let rows = (0..<count).map { i in
                 LogEntry(createdAt: Date(timeIntervalSince1970: Double(1_710_000_000 + (i / 2) * 121)),
                          message: "Synthetic \(i) " + String(repeating: "café 🎯 ", count: 6) + "end")
             }
             let original = LogEntry.chronological(rows)
-            try checkedStep("history_seed") { try disk.save(original, replacing: []) }
+            try checkedStep(record, "history_seed") { try disk.save(original, replacing: []) }
             var times: [String: Double] = [:]
             func timed<T>(_ name: String, _ body: () throws -> T) rethrows -> T {
-                XCTAssertTrue(Thread.isMainThread, "TT8_main_thread")
+                record.assertion("main_thread") {
+                    XCTAssertTrue(Thread.isMainThread, "TT8_main_thread")
+                }
                 let start = ProcessInfo.processInfo.systemUptime
                 let result: T
                 do { result = try body() }
                 catch {
+                    record.note("history_\(name)")
                     XCTFail("TT8_history_\(name)")
                     throw error
                 }
                 let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1000
-                XCTAssertGreaterThan(elapsed, 0, "TT8_elapsed")
+                record.assertion("elapsed") {
+                    XCTAssertGreaterThan(elapsed, 0, "TT8_elapsed")
+                }
                 times[name] = elapsed
                 return result
             }
             let store = timed("reopen") { LogStore(dataAvailable: { true }, makeDisk: { disk }) }
-            XCTAssertEqual(store.entries, original, "TT8_history_reopen")
-            let zone = try XCTUnwrap(TimeZone(identifier: "America/Chicago"), "TT8_history_zone")
+            record.assertion("history_reopen") {
+                XCTAssertEqual(store.entries, original, "TT8_history_reopen")
+            }
+            let zone = try record.check("history_zone") {
+                try XCTUnwrap(TimeZone(identifier: "America/Chicago"), "TT8_history_zone")
+            }
             let groups = timed("calendar") {
                 TimelineDay.newestFirst(store.entries, calendar: Calendar(identifier: .gregorian), timeZone: zone)
             }
-            XCTAssertEqual(groups.flatMap(\.entries), Array(original.reversed()), "TT8_history_order")
+            record.assertion("history_order") {
+                XCTAssertEqual(groups.flatMap(\.entries), Array(original.reversed()), "TT8_history_order")
+            }
             let session = store.sessionID
             try timed("saveOne") {
                 try store.add("One more", at: Date(timeIntervalSince1970: 1_800_000_000), session: session)
             }
-            let added = try XCTUnwrap(store.entries.last, "TT8_added_present")
-            XCTAssertEqual(added.message, "One more", "TT8_added_message")
+            let added = try record.check("added_present") {
+                try XCTUnwrap(store.entries.last, "TT8_added_present")
+            }
+            record.assertion("added_message") {
+                XCTAssertEqual(added.message, "One more", "TT8_added_message")
+            }
             try timed("editOne") {
                 try store.edit(added.id, message: "Adjusted", timestamp: Date(timeIntervalSince1970: 0),
                                session: session)
             }
-            XCTAssertEqual(store.entries.first?.id, added.id, "TT8_edit_order")
+            record.assertion("edit_order") {
+                XCTAssertEqual(store.entries.first?.id, added.id, "TT8_edit_order")
+            }
             try timed("deleteOne") { try store.delete(added.id, session: session) }
-            XCTAssertEqual(store.entries, original, "TT8_delete_records")
-            XCTAssertEqual(try disk.load(), original, "TT8_history_reload")
-            try checkedStep("history_marker") { try assertCommitted(disk, diagnostic: "TT8_history_marker") }
+            record.assertion("delete_records") {
+                XCTAssertEqual(store.entries, original, "TT8_delete_records")
+            }
+            try record.check("history_reload") {
+                XCTAssertEqual(try disk.load(), original, "TT8_history_reload")
+            }
+            try checkedStep(record, "history_marker") { try assertCommitted(disk, diagnostic: "TT8_history_marker") }
             let selected = Set(original.prefix(10).map(\.id))
             let file = try timed("selected10") {
                 try store.makeExport(selected: selected, format: .json, session: session)
             }
             let accepted = timed("handoff10") { store.canHandoffExport(file, session: session) }
             store.finishExport(file)
-            XCTAssertTrue(accepted, "TT8_handoff")
-            XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path), "TT8_export_cleanup")
+            record.assertion("handoff") {
+                XCTAssertTrue(accepted, "TT8_handoff")
+            }
+            record.assertion("export_cleanup") {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: file.url.path), "TT8_export_cleanup")
+            }
             samples[String(count)] = times
             peaks[String(count)] = try peakBytes()
         }
-        let attachment = XCTAttachment(data: try checkedStep("timing_encode") { try JSONEncoder().encode(samples) }, uniformTypeIdentifier: "public.json")
+        let attachment = XCTAttachment(data: try checkedStep(record, "timing_encode") { try JSONEncoder().encode(samples) }, uniformTypeIdentifier: "public.json")
         attachment.name = "TimeTraceHistoryMilliseconds"
         attachment.lifetime = .keepAlways
         add(attachment)
-        let memory = XCTAttachment(data: try checkedStep("peak_encode") { try JSONEncoder().encode(peaks) }, uniformTypeIdentifier: "public.json")
+        let memory = XCTAttachment(data: try checkedStep(record, "peak_encode") { try JSONEncoder().encode(peaks) }, uniformTypeIdentifier: "public.json")
         memory.name = "TimeTraceHistoryPeakRSSBytes"
         memory.lifetime = .keepAlways
         add(memory)
@@ -2561,7 +2645,12 @@ private final class ObservedKeychain: LogSecrets {
     private let real: KeychainLogSecrets
     private var recorded = false
 
-    init(_ real: KeychainLogSecrets) { self.real = real }
+    private let record: FailureRecord
+
+    init(_ real: KeychainLogSecrets, record: FailureRecord) {
+        self.real = real
+        self.record = record
+    }
 
     func read(_ item: LogSecret) throws -> Data? {
         try observe(item == .key ? "read_key" : "read_marker", item) { try real.read(item) }
@@ -2591,6 +2680,7 @@ private final class ObservedKeychain: LogSecrets {
                 case LogError.keyUnavailable: reason = "unavailable"
                 default: reason = "other"
                 }
+                record.note("\(point)_\(reason)")
                 XCTFail("TT8_\(point)_\(reason)")
             }
             throw error
@@ -2626,10 +2716,102 @@ private final class ObservedKeychain: LogSecrets {
     }
 }
 
-private func checkedStep<T>(_ point: String, _ operation: () throws -> T) rethrows -> T {
-    do { return try operation() }
+private func checkedStep<T>(_ record: FailureRecord, _ point: String, _ operation: () throws -> T) rethrows -> T {
+    do { return try record.check(point, operation) }
     catch {
         XCTFail("TT8_\(point)")
         throw error
+    }
+}
+
+// Per invocation, never shared between cases. Keep the first observed failure,
+// even if subsequent assertions or item disposal also fail. Only enum values
+// can enter the attachment. Nothing here decides whether the test passes.
+private final class FailureRecord {
+    enum Method: String {
+        case keychain = "TimeTraceTests/LogTests/testRealKeychainDeviceOnlyItemsAndReopen"
+        case metrics = "TimeTraceTests/LogTests/testNativeReopenTimelineAndWriteMetrics"
+    }
+
+    private enum Point: String {
+        case unobserved
+        case accessible, account, added_message, added_present, attribute_shape, attributes_absent
+        case attributes_auth, attributes_duplicate, attributes_entitlement, attributes_interaction
+        case attributes_other, attributes_parameter, attributes_unavailable, authenticated_reopen
+        case authenticated_save, delete_absent, delete_auth, delete_duplicate, delete_entitlement
+        case delete_interaction, delete_other, delete_parameter, delete_records, delete_unavailable
+        case dispose_auth, dispose_duplicate, dispose_entitlement, dispose_interaction, dispose_other
+        case dispose_parameter, dispose_unavailable, duplicate_absent, duplicate_accepted, duplicate_auth
+        case duplicate_entitlement, duplicate_interaction, duplicate_ok, duplicate_other
+        case duplicate_parameter, duplicate_unavailable, edit_order, elapsed, empty_key, empty_marker
+        case export_cleanup, handoff, history_deleteOne, history_editOne, history_empty, history_marker
+        case history_order, history_reload, history_reopen, history_saveOne, history_seed
+        case history_selected10, history_zone, initial_load, initial_marker, insert_key_other
+        case insert_key_probe_absent, insert_key_probe_auth, insert_key_probe_cleanup
+        case insert_key_probe_duplicate, insert_key_probe_entitlement, insert_key_probe_interaction
+        case insert_key_probe_ok, insert_key_probe_other, insert_key_probe_parameter
+        case insert_key_probe_unavailable, insert_marker_other, insert_marker_probe_absent
+        case insert_marker_probe_auth, insert_marker_probe_cleanup, insert_marker_probe_duplicate
+        case insert_marker_probe_entitlement, insert_marker_probe_interaction, insert_marker_probe_ok
+        case insert_marker_probe_other, insert_marker_probe_parameter, insert_marker_probe_unavailable
+        case key_changed, key_length, key_present, main_thread, peak, peak_encode, read_key_invalid
+        case read_key_other, read_key_probe_absent, read_key_probe_auth, read_key_probe_duplicate
+        case read_key_probe_entitlement, read_key_probe_interaction, read_key_probe_ok
+        case read_key_probe_other, read_key_probe_parameter, read_key_probe_unavailable
+        case read_marker_invalid, read_marker_other, read_marker_probe_absent, read_marker_probe_auth
+        case read_marker_probe_duplicate, read_marker_probe_entitlement, read_marker_probe_interaction
+        case read_marker_probe_ok, read_marker_probe_other, read_marker_probe_parameter
+        case read_marker_probe_unavailable, readback, replace_marker_inconsistent, replace_marker_invalid
+        case replace_marker_other, replace_marker_unavailable, reread_absent, reread_auth
+        case reread_duplicate, reread_entitlement, reread_interaction, reread_other, reread_parameter
+        case reread_unavailable, service, sync, sync_type, timing_encode, update_absent, update_auth
+        case update_duplicate, update_entitlement, update_interaction, update_other, update_parameter
+        case update_unavailable, warm_marker, warm_open, warm_order, warm_read, warm_records, warm_reload
+        case warm_seed, warm_workload, warm_write, warm_zone, wrong_class_accepted, wrong_class_error
+        case wrong_class_fixture
+    }
+
+    private let owner: XCTestCase
+    private let method: Method
+    private var first: Point?
+
+    init(_ owner: XCTestCase, _ method: Method) {
+        self.owner = owner
+        self.method = method
+    }
+
+    func note(_ point: String) {
+        if first == nil { first = Point(rawValue: point) ?? .unobserved }
+    }
+
+    // No message parsing and no reevaluation of assertion arguments. Throws
+    // are recorded before rethrow. For nonthrowing XCTest assertions a point
+    // requires a synchronous increase in this test's failure count.
+    func check<T>(_ point: String, _ body: () throws -> T) rethrows -> T {
+        let before = owner.testRun?.totalFailureCount
+        do {
+            let value = try body()
+            if let before, let after = owner.testRun?.totalFailureCount, after > before {
+                note(point)
+            }
+            return value
+        } catch {
+            note(point)
+            throw error
+        }
+    }
+
+    func assertion(_ point: String, _ body: () -> Void) {
+        check(point, body)
+    }
+
+    func attach() {
+        guard first != nil || (owner.testRun?.totalFailureCount ?? 0) > 0 else { return }
+        let point = first ?? .unobserved
+        let json = #"{"version":1,"method":"\#(method.rawValue)","point":"\#(point.rawValue)"}"#
+        let record = XCTAttachment(data: Data(json.utf8), uniformTypeIdentifier: "public.json")
+        record.name = method == .metrics ? "TimeTraceR9Metrics" : "TimeTraceR9Keychain"
+        record.lifetime = .keepAlways
+        owner.add(record)
     }
 }
