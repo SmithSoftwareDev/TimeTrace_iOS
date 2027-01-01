@@ -18,6 +18,7 @@ import uuid
 sys.dont_write_bytecode = True
 import qualify as q
 import r10_evidence as ev
+import r13_evidence as diagnostic
 from r10_evidence import require
 sys.path.insert(0, str(q.HERE.parents[1] / "scripts"))
 from ci_gate import parse_evidence
@@ -25,7 +26,7 @@ from qualify_simulator import runtime_id, version
 
 COMMIT = "15d0040aa005d4f867063d38c4819b638952219c"
 TREE = "1e95a035880e0d3c1951ff8aab2694f2f97ff5e2"
-REF = "refs/heads/ci/d-pre-native-r12"
+REF = "refs/heads/ci/d-pre-native-r13"
 MODEL = "com.apple.CoreSimulator.SimDeviceType.iPhone-15"
 SILENT = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 IOS = "com.apple.CoreSimulator.SimRuntime.iOS-"
@@ -147,7 +148,7 @@ def inspect(bundle, device, build, outcome, window):
             exported = open_folder(stack, folder)
         except Exception:
             exported = None
-        return ev.observe(outcome, summary, tree, device.lower(), build, exported, mirror, window)
+        return diagnostic.observe(outcome, summary, tree, device.lower(), build, exported, mirror, window)
 
 
 def exhausted(state, reason):
@@ -470,7 +471,7 @@ def execute():
     return state
 
 
-def public(state):
+def public(state, *, current=False):
     require(set(state) <= {"stage", "reason", "command", "simulator_cleanup", "scratch_cleanup",
                            "observations", "work_deadline", "setup_deadline", "build_deadline"})
     stage = state["stage"]
@@ -512,6 +513,11 @@ def public(state):
         require(all(out[k] in ("passed", "failed") for k in ("simulator_cleanup", "scratch_cleanup")))
         items = state["observations"]
         require(set(items) == set(ev.ap.NAMES.values()))
+        if current or any("display" in item for item in items.values()):
+            out.update(diagnostic.projection(items, code))
+            return out
+        # Offline replay of the frozen R10–R12 fixtures only. The wire
+        # encoder and the R13 receipt validator always require current=True.
         for identity, key in ev.ap.NAMES.items():
             item = items[key]
             via = item["attribution"]
@@ -568,7 +574,14 @@ def public(state):
     return out
 
 
+def wire(state):
+    record = public(state, current=True)
+    line = "TimeTrace R13 " + json.dumps(record, sort_keys=True, separators=(",", ":"))
+    require(line.isascii() and len(line) < 1024)
+    return line
+
+
 if __name__ == "__main__":
-    print("TimeTrace R12 " + json.dumps(public(execute()), sort_keys=True, separators=(",", ":")))
+    print(wire(execute()))
     # A two-case diagnostic cannot turn a release check green, even with two passes.
     raise SystemExit(1)

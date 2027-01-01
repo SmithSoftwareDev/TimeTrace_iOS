@@ -1,7 +1,7 @@
 name: TimeTrace focused calibration only
 on:
   push:
-    branches: [ci/d-pre-native-r12]
+    branches: [ci/d-pre-native-r13]
     paths: [.github/workflows/qualify-native.yml]
 permissions:
   contents: read
@@ -10,8 +10,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   focused-pair:
-    name: r12-calibration-debug
-    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native-r12' && github.event.created == true && github.event.forced == false && github.run_attempt == '1' }}
+    name: r13-calibration-debug
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native-r13' && github.event.created == true && github.event.forced == false && github.run_attempt == '1' }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
