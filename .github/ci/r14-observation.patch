@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+diff --git a/Tests/LogTests.swift b/Tests/LogTests.swift
+index 7236243921105e0d1cae442b60556344cf551321..48914fb559e81f3b9c012b9baab8356cc2c974f4 100644
+--- a/Tests/LogTests.swift
++++ b/Tests/LogTests.swift
+@@ -2654,7 +2654,11 @@ private final class ObservedKeychain: LogSecrets {
+     private let record: FailureRecord
+
+     init(_ real: KeychainLogSecrets, record: FailureRecord) {
+-        self.real = real
++        var observed = real
++        observed.statusObserver = { [weak record] operation, status in
++            record?.capture(operation, status)
++        }
++        self.real = observed
+         self.record = record
+     }
+
+@@ -2783,6 +2787,29 @@ private final class FailureRecord {
+     private let owner: XCTestCase
+     private let method: Method
+     private var first: Point?
++    private var original = "none"
++    private var controlPoint = "none"
++    private var events: [Point] = []
++
++    // Bind the original status only before the first observation. Probes
++    // and direct test operations never call this adapter callback.
++    func capture(_ operation: String, _ status: OSStatus) {
++        guard first == nil else { return }
++        original = original == "none" ? operation + "_" + securityCategory(status) : "ambiguous"
++    }
++
++    private func finishTrace() {
++        guard controlPoint != "none", events.count <= 16 else { return }
++        let matched = Bundle.main.bundleIdentifier == "org.example.MomentLine"
++            && Bundle.main.executableURL?.lastPathComponent == "TimeTrace"
++            && Bundle(for: LogTests.self).bundleIdentifier == "org.example.MomentLineTests"
++        let host = matched ? "match" : "mismatch"
++        let codes = events.map { "\"\($0.rawValue)\"" }.joined(separator: ",")
++        let text = #"{"version":1,"method":"\#(method.rawValue)","control":"\#(controlPoint)","host":"\#(host)","original":"\#(original)","events":[\#(codes)]}"#
++        let name = method == .metrics ? "TimeTraceR14Metrics" : "TimeTraceR14Keychain"
++        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".r14")
++        try? Data(text.utf8).write(to: url, options: .withoutOverwriting)
++    }
+
+     init(_ owner: XCTestCase, _ method: Method) {
+         self.owner = owner
+@@ -2791,6 +2818,8 @@ private final class FailureRecord {
+
+     func note(_ point: String) {
+         if first == nil { first = Point(rawValue: point) ?? .unobserved }
++        let event = Point(rawValue: point) ?? .unobserved
++        if events.count <= 16 && !events.contains(event) { events.append(event) }
+     }
+
+     // No message parsing and no reevaluation of assertion arguments. Throws
+@@ -2826,6 +2855,7 @@ private final class FailureRecord {
+             try control.check(expected.rawValue) { () throws -> Void in throw Fixture.known }
+         } catch Fixture.known {
+             guard control.first == expected else { return }
++            controlPoint = expected.rawValue
+             control.emit(expected, name: method == .metrics ? "TimeTraceR10Metrics" : "TimeTraceR10Keychain")
+         } catch {
+             return
+@@ -2834,6 +2864,7 @@ private final class FailureRecord {
+ #endif
+
+     func attach() {
++        defer { finishTrace() }
+         guard first != nil || (owner.testRun?.totalFailureCount ?? 0) > 0 else { return }
+         let point = first ?? .unobserved
+         emit(point, name: method == .metrics ? "TimeTraceR9Metrics" : "TimeTraceR9Keychain")
+diff --git a/TimeTrace/SecureLog.swift b/TimeTrace/SecureLog.swift
+index 1c6223eba3db0faeb60b39a90a2761199fdf14cb..1ab92ed0f6fc097fc220c10b2ec421723e7a4006 100644
+--- a/TimeTrace/SecureLog.swift
++++ b/TimeTrace/SecureLog.swift
+@@ -372,6 +372,13 @@ protocol LogSecrets {
+ struct KeychainLogSecrets: LogSecrets {
+     let service: String
+
++    // Only in the temporary focused simulator build. No change to the
++    // selector, Security call, error translation or returned value.
++#if !(TIMETRACE_R10 && DEBUG && targetEnvironment(simulator))
++#error("Focused instrumentation requires a Debug simulator test host")
++#endif
++    var statusObserver: ((String, OSStatus) -> Void)?
++
+     private func query(_ item: LogSecret) -> [String: Any] {
+         [kSecClass as String: kSecClassGenericPassword,
+          kSecAttrService as String: service,
+@@ -392,7 +399,10 @@ struct KeychainLogSecrets: LogSecrets {
+         var result: CFTypeRef?
+         let status = SecItemCopyMatching(request as CFDictionary, &result)
+         if status == errSecItemNotFound { return nil }
+-        guard status == errSecSuccess else { throw LogError.keyUnavailable }
++        guard status == errSecSuccess else {
++            statusObserver?("read", status)
++            throw LogError.keyUnavailable
++        }
+         guard let attributes = result as? [String: Any],
+               attributes[kSecAttrAccessible as String] as? String ==
+                   kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String,
+@@ -406,7 +416,9 @@ struct KeychainLogSecrets: LogSecrets {
+         var request = query(item)
+         request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+         request[kSecValueData as String] = data
+-        guard SecItemAdd(request as CFDictionary, nil) == errSecSuccess else {
++        let status = SecItemAdd(request as CFDictionary, nil)
++        guard status == errSecSuccess else {
++            statusObserver?("add", status)
+             throw LogError.keyUnavailable
+         }
+     }
+@@ -416,7 +428,9 @@ struct KeychainLogSecrets: LogSecrets {
+         // the exact prior marker before updating the existing Keychain item.
+         guard try read(.marker) == previous.bytes else { throw LogError.inconsistentStore }
+         let attributes = [kSecValueData as String: next.bytes]
+-        guard SecItemUpdate(query(.marker) as CFDictionary, attributes as CFDictionary) == errSecSuccess else {
++        let status = SecItemUpdate(query(.marker) as CFDictionary, attributes as CFDictionary)
++        guard status == errSecSuccess else {
++            statusObserver?("update", status)
+             throw LogError.keyUnavailable
+         }
+     }

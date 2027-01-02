@@ -351,13 +351,36 @@ def primary_bindings(summary, tree, bad, values):
         # The existing primary gate already verifies method names and URLs.
         # Limit the second check to contextual fields with known semantics.
         fields = set(sf.SHARED) | {"deviceId", "modelName", "osVersion", "platform",
-                                   "arguments", "repetitionNumber"}
+                                   "arguments", "repetitionNumber", "targetName"}
         require(not set(node).intersection({"device", "devices", "testPlanConfiguration",
                                             "testPlanConfigurations", "executionId", "iterationNumber"}))
         context_data = {key: node[key] for key in fields.intersection(node)}
         status = base.metadata(context_data, identity, identity in bad, device, values)
         require(status == "verified" or status in base.OPTIONAL)
 
+    # The two case views must not conceal a separate destination,
+    # test iteration or conflicting configuration on enclosing nodes.
+    plan = tree["testNodes"][0]
+    target = plan["children"][0]
+    destination = summary["devicesAndConfigurations"][0]
+    outer = [summary, destination, tree]
+    parents = [plan, target, *target["children"]]
+    for view in outer:
+        for field in ("device", "testPlanConfiguration"):
+            if field in view:
+                parents.append(view[field])
+        for field in ("devices", "testPlanConfigurations"):
+            parents.extend(view.get(field, []))
+    for row in outer + parents:
+        require(not set(row).intersection({"executionId", "iterationNumber"}))
+        fields = set(sf.SHARED) | {"deviceId", "modelName", "osVersion", "platform",
+                                   "arguments", "repetitionNumber", "targetName"}
+        data = {key: row[key] for key in fields.intersection(row)}
+        status = base.metadata(data, ap.KEYCHAIN, False, device, values)
+        require(status == "verified" or status in base.OPTIONAL)
+    for row in parents:
+        require(not set(row).intersection({"device", "devices", "testPlanConfiguration",
+                                           "testPlanConfigurations"}))
     for item in summary["testFailures"]:
         validate(item, fe.failed_identity(item, PAIR), issue=True)
     for suite in tree["testNodes"][0]["children"][0]["children"]:
@@ -369,7 +392,7 @@ def primary_bindings(summary, tree, bad, values):
                 validate(detail, identity)
 
 
-def observe(command, summary, tree, device, build, exported, mirrored, window):
+def observe(command, summary, tree, device, build, exported, mirrored, window, reconcile=None):
     bad, binding = base.primary(command, summary, tree, device, build)
     try:
         try:
@@ -391,6 +414,13 @@ def observe(command, summary, tree, device, build, exported, mirrored, window):
                     comparison=["unknown" if not a.point or not b.point else "same" if a.point == b.point
                                 else "different" for a, b in zip(attachments, copy)])
         via = verdict(item)
+        if reconcile is not None:
+            # The R14 observer receives only the point authorized by the same
+            # complete transport gate. A partial pair can never supply it.
+            point = ((attachments if via == "export" else copy)[1].point
+                     if via in ("both", "mirror", "export") else None)
+            result[alias] = reconcile(identity, item, via, point)
+            continue
         if via in ("both", "mirror", "export"):
             point = (attachments if via == "export" else copy)[1].point
             try:

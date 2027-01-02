@@ -60,7 +60,8 @@ FAILURES = {
     "appearance_set": ENUMERATION,
     "appearance_read": ENUMERATION,
     "appearance_validation": ("unsupported_format", "mismatch"),
-    "compilation": ("setup_exhausted", "timeout", "nonzero", "invocation_error", "invalid_status"),
+    "compilation": ("setup_exhausted", "timeout", "nonzero", "invocation_error", "invalid_status",
+                    "settings_rejected", "product_rejected", "signature_rejected", "inspection_timeout"),
     "test_execution": ("result_conflict", "test_budget", "invalid_status"),
     "evidence": ("work_exhausted", "timeout", "unavailable", "rejected"),
 }
@@ -68,17 +69,17 @@ STAGES = ("host", "checkout", "scratch", *FAILURES, "postcheck", "complete")
 COMMANDS = ("unknown", "not_run", "invocation_error", "timeout", "signal", "exit_65", "nonzero", "exit_0")
 
 
-def host():
+def host(ref=REF):
     env = os.environ
     required = dict(GITHUB_REPOSITORY="SmithSoftwareDev/TimeTrace_iOS", GITHUB_REPOSITORY_ID="1503017113",
-                    GITHUB_REF=REF, GITHUB_EVENT_NAME="push", GITHUB_RUN_ATTEMPT="1", GITHUB_JOB="focused-pair",
+                    GITHUB_REF=ref, GITHUB_EVENT_NAME="push", GITHUB_RUN_ATTEMPT="1", GITHUB_JOB="focused-pair",
                     RUNNER_ARCH="ARM64", RUNNER_OS="macOS", TIMETRACE_RUNNER_ENVIRONMENT="github-hosted")
     require(all(env.get(k) == v for k, v in required.items()))
     require(sys.platform == "darwin" and platform.machine() == "arm64")
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
     repo = event["repository"]
     require(event["created"] is True and event["forced"] is False and event["before"] == "0" * 40
-            and event["ref"] == REF and repo["full_name"] == required["GITHUB_REPOSITORY"]
+            and event["ref"] == ref and repo["full_name"] == required["GITHUB_REPOSITORY"]
             and repo["private"] is False and repo["visibility"] == "public" and repo["id"] == 1503017113
             and event["after"] == env["GITHUB_SHA"] and re.fullmatch("[0-9a-f]{40}", event["after"]))
 
@@ -129,7 +130,7 @@ def remaining(deadline):
     return seconds
 
 
-def inspect(bundle, device, build, outcome, window):
+def inspect(bundle, device, build, outcome, window, reader=diagnostic):
     require(bundle.is_dir() and not bundle.is_symlink() and (bundle / "Info.plist").is_file()
             and not (bundle / "Info.plist").is_symlink())
     deadline = time.monotonic() + 20
@@ -148,7 +149,7 @@ def inspect(bundle, device, build, outcome, window):
             exported = open_folder(stack, folder)
         except Exception:
             exported = None
-        return diagnostic.observe(outcome, summary, tree, device.lower(), build, exported, mirror, window)
+        return reader.observe(outcome, summary, tree, device.lower(), build, exported, mirror, window)
 
 
 def exhausted(state, reason):
@@ -167,22 +168,29 @@ def allocation(state, boundary, refusal):
     return now
 
 
-def workload(folder, device, build, state):
+def workload(folder, device, build, state, profile=None):
     state["stage"] = "compilation"
+    source = q.SOURCE if profile is None else profile.source
+    signing = ("CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO") if profile is None else profile.settings
     base = ["xcodebuild", "-project", "TimeTrace.xcodeproj", "-scheme", "TimeTrace",
             "-configuration", "Debug", "-destination", "platform=iOS Simulator,id=" + device,
             "-destination-timeout", "180", "-derivedDataPath", str(folder / "derived"),
             "-parallel-testing-enabled", "NO", "SWIFT_STRICT_CONCURRENCY=complete",
             "SWIFT_TREAT_WARNINGS_AS_ERRORS=YES", "GCC_TREAT_WARNINGS_AS_ERRORS=YES",
-            "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO",
+            *signing,
             "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) TIMETRACE_R10"]
+    if profile is not None:
+        try:
+            profile.guard(base, device, folder)
+        except Exception:
+            blocked(state, "settings_rejected")
     end = state["work_deadline"]
     now = allocation(state, "setup_deadline", "setup_exhausted")
     budget = min(end, state.get("build_deadline", end)) - now
     if budget <= 0:
         exhausted(state, "setup_exhausted")
     try:
-        compiled = subprocess.run(base + ["build-for-testing"], check=True, timeout=budget, cwd=q.SOURCE, **SILENT)
+        compiled = subprocess.run(base + ["build-for-testing"], check=True, timeout=budget, cwd=source, **SILENT)
     except (TimeoutError, subprocess.TimeoutExpired):
         blocked(state, "timeout")
     except subprocess.CalledProcessError:
@@ -190,6 +198,10 @@ def workload(folder, device, build, state):
     except OSError:
         blocked(state, "invocation_error")
 
+    if profile is not None:
+        if type(compiled.returncode) is not int or compiled.returncode:
+            blocked(state, "invalid_status")
+        profile.inspect_product(folder, state)
     state["stage"] = "test_execution"
     bundle = folder / "pair.xcresult"
     if os.path.lexists(bundle):
@@ -202,7 +214,7 @@ def workload(folder, device, build, state):
         blocked(state, "invalid_status")
     started = time.time_ns()
     try:
-        code = subprocess.run(args, timeout=budget, cwd=q.SOURCE, **SILENT).returncode
+        code = subprocess.run(args, timeout=budget, cwd=source, **SILENT).returncode
     except (TimeoutError, subprocess.TimeoutExpired):
         state["command"] = "timeout"
         raise
@@ -221,7 +233,8 @@ def workload(folder, device, build, state):
     if time.monotonic() >= end:
         blocked(state, "work_exhausted")
     try:
-        records = inspect(bundle, device, build, state["command"], window)
+        records = inspect(bundle, device, build, state["command"], window,
+                          diagnostic if profile is None else profile.reader)
     except (TimeoutError, subprocess.TimeoutExpired):
         blocked(state, "timeout")
     except OSError:
@@ -232,6 +245,8 @@ def workload(folder, device, build, state):
         blocked(state, "timeout")
     state["stage"] = "postcheck"
     checkout()
+    if profile is not None:
+        profile.verify_inputs()
     state["observations"] = records
     state["stage"] = "complete"
 
@@ -409,7 +424,7 @@ def verify_boot(state, raw, device, runtime, name):
         blocked(state, "not_booted")
 
 
-def simulator(folder, state):
+def simulator(folder, state, profile=None):
     state["stage"] = "toolchain"
     try:
         q.toolchain(lambda *args: setup(state, "toolchain", 120, *args), "current")
@@ -438,7 +453,7 @@ def simulator(folder, state):
             blocked(state, "unsupported_format")
         if appearance.lower() != "light":
             blocked(state, "mismatch")
-        workload(folder, device, build, state)
+        workload(folder, device, build, state, profile)
     finally:
         state["simulator_cleanup"] = "failed"
         try:
@@ -448,13 +463,13 @@ def simulator(folder, state):
             pass
 
 
-def execute():
+def execute(profile=None):
     state = dict(stage="host", command="not_run", simulator_cleanup="not_started", scratch_cleanup="not_started")
     start = time.monotonic()
     state.update(setup_deadline=start + SETUP, build_deadline=start + BUILD_END, work_deadline=start + WORK_END)
     os.umask(0o077)
     try:
-        host()
+        host(REF if profile is None else profile.ref)
         state["stage"] = "checkout"
         checkout()
         state["stage"] = "scratch"
@@ -462,7 +477,9 @@ def execute():
         state["scratch_cleanup"] = "failed"
         try:
             require(shutil.disk_usage(folder).free >= 12 * 1024**3)
-            simulator(folder, state)
+            if profile is not None:
+                profile.prepare(folder, state)
+            simulator(folder, state, profile)
         finally:
             shutil.rmtree(folder)
             state["scratch_cleanup"] = "passed"
@@ -471,7 +488,7 @@ def execute():
     return state
 
 
-def public(state, *, current=False):
+def public(state, *, current=False, reader=diagnostic):
     require(set(state) <= {"stage", "reason", "command", "simulator_cleanup", "scratch_cleanup",
                            "observations", "work_deadline", "setup_deadline", "build_deadline"})
     stage = state["stage"]
@@ -514,7 +531,7 @@ def public(state, *, current=False):
         items = state["observations"]
         require(set(items) == set(ev.ap.NAMES.values()))
         if current or any("display" in item for item in items.values()):
-            out.update(diagnostic.projection(items, code))
+            out.update(reader.projection(items, code))
             return out
         # Offline replay of the frozen R10–R12 fixtures only. The wire
         # encoder and the R13 receipt validator always require current=True.

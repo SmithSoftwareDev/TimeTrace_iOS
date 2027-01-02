@@ -1,7 +1,7 @@
 name: TimeTrace focused calibration only
 on:
   push:
-    branches: [ci/d-pre-native-r13]
+    branches: [ci/d-pre-native-r14]
     paths: [.github/workflows/qualify-native.yml]
 permissions:
   contents: read
@@ -10,8 +10,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   focused-pair:
-    name: r13-calibration-debug
-    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native-r13' && github.event.created == true && github.event.forced == false && github.run_attempt == '1' }}
+    name: r14-calibration-debug
+    if: ${{ github.repository == 'SmithSoftwareDev/TimeTrace_iOS' && github.event.repository.id == 1503017113 && github.event.repository.visibility == 'public' && github.event.repository.private == false && github.ref == 'refs/heads/ci/d-pre-native-r14' && github.event.created == true && github.event.forced == false && github.run_attempt == '1' }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -33,4 +33,4 @@ jobs:
         shell: bash
         env:
           TIMETRACE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 -B harness/.github/ci/r10.py 2>/dev/null
+        run: python3 -B harness/.github/ci/r14.py 2>/dev/null
