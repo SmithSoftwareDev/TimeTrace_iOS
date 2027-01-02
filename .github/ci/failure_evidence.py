@@ -106,7 +106,7 @@ def public(item):
     return result
 
 
-def read_view(bundle, name, deadline):
+def read_view(bundle, name, deadline, *, with_bytes=False):
     """At most one MiB per view. Both calls share a wall clock deadline."""
     check(name in ("summary", "tests"))
     args = ["xcrun", "xcresulttool", "get", "test-results", name, "--path", str(bundle)]
@@ -132,7 +132,7 @@ def read_view(bundle, name, deadline):
         obj = contract()[0].parse_evidence(bytes(data))
         json.dumps(obj, allow_nan=False)
         check(type(obj) is dict)
-        return obj
+        return (obj, bytes(data)) if with_bytes else obj
     finally:
         child.stdout.close()
         if child.poll() is None:

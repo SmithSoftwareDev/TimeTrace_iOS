@@ -69,10 +69,10 @@ STAGES = ("host", "checkout", "scratch", *FAILURES, "postcheck", "complete")
 COMMANDS = ("unknown", "not_run", "invocation_error", "timeout", "signal", "exit_65", "nonzero", "exit_0")
 
 
-def host(ref=REF):
+def host(ref=REF, job="focused-pair"):
     env = os.environ
     required = dict(GITHUB_REPOSITORY="SmithSoftwareDev/TimeTrace_iOS", GITHUB_REPOSITORY_ID="1503017113",
-                    GITHUB_REF=ref, GITHUB_EVENT_NAME="push", GITHUB_RUN_ATTEMPT="1", GITHUB_JOB="focused-pair",
+                    GITHUB_REF=ref, GITHUB_EVENT_NAME="push", GITHUB_RUN_ATTEMPT="1", GITHUB_JOB=job,
                     RUNNER_ARCH="ARM64", RUNNER_OS="macOS", TIMETRACE_RUNNER_ENVIRONMENT="github-hosted")
     require(all(env.get(k) == v for k, v in required.items()))
     require(sys.platform == "darwin" and platform.machine() == "arm64")
@@ -424,7 +424,7 @@ def verify_boot(state, raw, device, runtime, name):
         blocked(state, "not_booted")
 
 
-def simulator(folder, state, profile=None):
+def simulator(folder, state, profile=None, *, worker=None):
     state["stage"] = "toolchain"
     try:
         q.toolchain(lambda *args: setup(state, "toolchain", 120, *args), "current")
@@ -453,7 +453,7 @@ def simulator(folder, state, profile=None):
             blocked(state, "unsupported_format")
         if appearance.lower() != "light":
             blocked(state, "mismatch")
-        workload(folder, device, build, state, profile)
+        (worker or workload)(folder, device, build, state, profile)
     finally:
         state["simulator_cleanup"] = "failed"
         try:
